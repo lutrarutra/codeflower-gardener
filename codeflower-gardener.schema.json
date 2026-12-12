@@ -1,0 +1,95 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/lutrarutra/codeflower-gardener/main/codeflower-gardener.schema.json",
+  "title": "codeflower-gardener config (.github/codeflower-gardener.yml)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version"],
+  "properties": {
+    "version": { "const": 1 },
+    "defaults": { "$ref": "#/$defs/settings", "description": "How runs work; tasks, issues and replies can each override any of these." },
+    "access": { "$ref": "#/$defs/access", "description": "Who may start issue runs and pull request follow-ups." },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "runs_per_day": { "type": "integer", "minimum": 0, "description": "Issue and reply runs in the whole repository in 24 hours (0: no limit)." },
+        "runs_per_thread": { "type": "integer", "minimum": 0, "description": "Runs on one issue or pull request (0: no limit)." }
+      }
+    },
+    "trigger": { "type": "string", "pattern": "^[@/]", "default": "@codeflower-gardener", "description": "The mention that starts issue runs and follow-ups." },
+    "tasks": {
+      "type": ["object", "null"],
+      "propertyNames": { "pattern": "^[a-z0-9][a-z0-9-]{0,39}$", "not": { "const": "doctor" } },
+      "additionalProperties": { "$ref": "#/$defs/task" }
+    },
+    "issues": {
+      "allOf": [{ "$ref": "#/$defs/settings" }],
+      "type": "object",
+      "unevaluatedProperties": false,
+      "description": "Issue runs: label an issue, or mention the trigger on it.",
+      "properties": {
+        "enabled": { "type": "boolean", "description": "Issue runs are off unless true." },
+        "label": { "type": "string", "default": "gardener" },
+        "prompt": { "type": "string", "description": "A Markdown file in the repository with your conventions for fixes and features." },
+        "access": { "$ref": "#/$defs/access" }
+      }
+    },
+    "replies": {
+      "allOf": [{ "$ref": "#/$defs/settings" }],
+      "type": "object",
+      "unevaluatedProperties": false,
+      "description": "Follow-ups on the gardener's pull requests. Agent and model always come from the pull request.",
+      "properties": {
+        "enabled": { "type": "boolean", "default": true },
+        "access": { "$ref": "#/$defs/access" },
+        "agent": false,
+        "model": false
+      }
+    }
+  },
+  "$defs": {
+    "settings": {
+      "type": "object",
+      "properties": {
+        "agent": { "enum": ["claude", "codex", "dsh"] },
+        "model": { "type": "string", "description": "The agent's model, as the agent names it (e.g. opus)." },
+        "effort": { "type": "string", "description": "Reasoning effort the agent offers (low, medium, high, max)." },
+        "max_rounds": { "type": "integer", "minimum": 1, "description": "How often the agent is sent back to unfinished work." },
+        "timeout": { "type": "string", "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$", "description": "e.g. 90m or 1h30m." },
+        "options": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Other agent settings by id." },
+        "setup": { "type": "string", "description": "A hint: the command that installs the repository's dependencies." },
+        "network": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Hosts the sandbox may reach beyond the default package sources (or @preset); [open] turns isolation off."
+        }
+      }
+    },
+    "access": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "permission": { "enum": ["triage", "write", "maintain", "admin"], "default": "write" },
+        "users": { "type": "array", "items": { "type": "string" }, "description": "Only these logins (who also need the permission)." }
+      }
+    },
+    "task": {
+      "allOf": [{ "$ref": "#/$defs/settings" }],
+      "type": "object",
+      "unevaluatedProperties": false,
+      "required": ["schedule", "prompt"],
+      "properties": {
+        "schedule": {
+          "type": "string",
+          "description": "daily, weekly, monthly (each in a slot of its own), or a five-field cron expression in UTC, counted in whole hours.",
+          "anyOf": [{ "enum": ["daily", "weekly", "monthly"] }, { "pattern": "^\\S+ \\S+ \\S+ \\S+ \\S+$" }]
+        },
+        "prompt": { "type": "string", "description": "The task's Markdown prompt in the repository; {{target}} is the check's output." },
+        "check": { "type": "string", "description": "A command run before the agent, without secrets; empty output skips the run, its last line is {{target}}." },
+        "output": { "enum": ["pull-request", "issue"], "default": "pull-request" },
+        "title": { "type": "string", "description": "The pull request's or issue's title; {{target}} is replaced." }
+      }
+    }
+  }
+}

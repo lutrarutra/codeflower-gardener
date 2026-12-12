@@ -1,0 +1,52 @@
+# codeflower-gardener's settings. Check them with `codeflower-gardener validate`,
+# and the whole setup by running the gardener workflow with the task "doctor".
+version: 1
+
+# How runs work; tasks, issues and replies can each override any of these.
+defaults:
+  agent: {{.Agent}}              # claude, codex or dsh
+  # model: opus                  # the agent's model (default: the agent's own)
+  # effort: high                 # low, medium, high, max (what the agent offers)
+  max_rounds: 3                  # how often the agent is sent back to unfinished work
+  timeout: 60m
+  # setup: npm ci                # a hint; the agent installs the toolchain itself
+  # network: [registry.example.org]   # hosts beyond the default package sources, or [open]
+
+# Who may start issue runs and pull request follow-ups.
+access:
+  permission: write              # triage, write, maintain or admin
+  # users: [someone]             # only these people (who also need the permission)
+
+limits:
+  runs_per_day: 20               # issue and reply runs in the whole repository
+  runs_per_thread: 10            # on one issue or pull request
+
+trigger: "{{.Trigger}}"
+
+# Scheduled tasks: a schedule (daily, weekly, monthly or a cron expression, UTC)
+# and a Markdown prompt in the repository.
+tasks:
+#  dependencies:
+#    schedule: weekly
+#    prompt: .github/gardener/dependencies.md
+#    output: pull-request        # or issue: a report, and a pull request only with changes
+#  security:
+#    schedule: monthly
+#    prompt: .github/gardener/security.md
+#    output: issue
+
+# Label an issue "{{.Label}}", or mention {{.Trigger}} on it, and the agent works on it.
+issues:
+  enabled: true
+  label: {{.Label}}
+  # prompt: .github/gardener/issue.md   # your conventions for fixes and features
+  # effort: high
+  # max_rounds: 5
+  # timeout: 90m
+
+# Mention {{.Trigger}} on the gardener's pull requests (or request changes) and it
+# follows up on the same branch, with the agent that opened the pull request.
+replies:
+  enabled: true
+  # max_rounds: 2
+  # timeout: 30m

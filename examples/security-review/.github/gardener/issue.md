@@ -1,0 +1,4 @@
+- Add or update a test that fails without your fix and passes with it.
+- Follow the style of the code around your change; run `make lint` and `make test`.
+- Update `CHANGELOG.md` under "Unreleased" for user-visible changes.
+- Do not change the public API without saying so in the summary.

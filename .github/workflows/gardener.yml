@@ -1,0 +1,248 @@
+# The gardener's reusable workflow. A repository calls it from its own
+# .github/workflows/gardener.yml (codeflower-gardener init writes it):
+#
+#   jobs:
+#     gardener:
+#       uses: lutrarutra/codeflower-gardener/.github/workflows/gardener.yml@v0
+#       with: {task: "${{ inputs.task }}"}
+#       secrets: inherit
+#
+#  plan     no AI, App token: reads the event and the config from the default
+#           branch, checks who asked, the limits and the agent's credential,
+#           acknowledges the request, and writes a folder per run.
+#  agent    per run, read-only, no GitHub token in the sandbox: the task's
+#           check (without secrets), then the agent in the code flower sandbox
+#           (codeflower task, network-isolated), and its patch and summary.
+#  publish  per run, App token, no AI and no code from the repository: applies
+#           the patch, pushes, and opens or updates the pull request, the
+#           task's issue or the answer.
+#
+# Repository settings:
+#   vars.GARDENER_CLIENT_ID, secrets.GARDENER_APP_KEY   the gardener's GitHub App
+#   the agent's credential: ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN
+#     (claude), OPENAI_API_KEY (codex), DEEPSEEK_API_KEY (dsh)
+
+name: gardener
+
+on:
+  workflow_call:
+    inputs:
+      task:
+        description: The task a dispatch runs, or doctor
+        type: string
+        required: false
+        default: ""
+      runs-on:
+        description: The runner (Linux, with Docker)
+        type: string
+        required: false
+        default: ubuntu-latest
+
+permissions:
+  contents: read
+
+env:
+  # Set by the release (make release): the gardener and the code flower app it
+  # runs, whose release picks the sandbox image.
+  GARDENER_VERSION: v0.1.0
+  CODEFLOWER_VERSION: v0.50.1
+
+jobs:
+  plan:
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 15
+    outputs:
+      runs: ${{ steps.plan.outputs.runs }}
+      any: ${{ steps.plan.outputs.any }}
+      bot: ${{ steps.app.outputs.app-slug }}[bot]
+    steps:
+      # Asking for the permissions here fails early when the App lacks one.
+      - id: app
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.GARDENER_CLIENT_ID }}
+          private-key: ${{ secrets.GARDENER_APP_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+
+      - name: Install codeflower-gardener
+        run: |
+          case "$(uname -m)" in x86_64) arch=amd64 ;; aarch64|arm64) arch=arm64 ;; *) echo "::error::unsupported runner $(uname -m)"; exit 1 ;; esac
+          base="https://github.com/lutrarutra/codeflower-gardener/releases/download/$GARDENER_VERSION"
+          name="codeflower-gardener-$GARDENER_VERSION-linux-$arch"
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/bin/$name" "$base/$name"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/SHA256SUMS" "$base/SHA256SUMS"
+          (cd "$RUNNER_TEMP/bin" && grep " $name\$" "$RUNNER_TEMP/SHA256SUMS" | sha256sum -c -)
+          mv "$RUNNER_TEMP/bin/$name" "$RUNNER_TEMP/bin/codeflower-gardener"
+          chmod +x "$RUNNER_TEMP/bin/codeflower-gardener"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      # The credentials are here only for the preflight check.
+      - id: plan
+        env:
+          GARDENER_TOKEN: ${{ steps.app.outputs.token }}
+          TASK: ${{ inputs.task }}
+          BOT: ${{ steps.app.outputs.app-slug }}[bot]
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          CODEX_API_KEY: ${{ secrets.CODEX_API_KEY }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+        run: codeflower-gardener plan --out "$RUNNER_TEMP/plan" --task "$TASK" --bot "$BOT"
+
+      - if: steps.plan.outputs.any == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: gardener-plan
+          path: ${{ runner.temp }}/plan
+          retention-days: 7
+
+      # A task that cannot start fails the job, after the others went ahead.
+      - if: steps.plan.outputs.problems != ''
+        env:
+          PROBLEMS: ${{ steps.plan.outputs.problems }}
+        run: |
+          echo "::error::$PROBLEMS"
+          exit 1
+
+  agent:
+    needs: plan
+    # Also when the plan job failed for another task's problem.
+    if: ${{ !cancelled() && needs.plan.outputs.any == 'true' }}
+    runs-on: ${{ inputs.runs-on }}
+    # The run's own --timeout stops the agent first and leaves time to wrap up.
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.runs) }}
+    # One run at a time on each task, issue and pull request.
+    concurrency:
+      group: gardener-${{ github.repository }}-${{ matrix.lock }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ matrix.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: gardener-plan
+          path: ${{ runner.temp }}/plan
+
+      - name: Install codeflower-gardener
+        run: |
+          case "$(uname -m)" in x86_64) arch=amd64 ;; aarch64|arm64) arch=arm64 ;; *) echo "::error::unsupported runner $(uname -m)"; exit 1 ;; esac
+          base="https://github.com/lutrarutra/codeflower-gardener/releases/download/$GARDENER_VERSION"
+          name="codeflower-gardener-$GARDENER_VERSION-linux-$arch"
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/bin/$name" "$base/$name"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/SHA256SUMS" "$base/SHA256SUMS"
+          (cd "$RUNNER_TEMP/bin" && grep " $name\$" "$RUNNER_TEMP/SHA256SUMS" | sha256sum -c -)
+          mv "$RUNNER_TEMP/bin/$name" "$RUNNER_TEMP/bin/codeflower-gardener"
+          chmod +x "$RUNNER_TEMP/bin/codeflower-gardener"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      # The repository's own code: no secrets in this step.
+      - id: check
+        if: matrix.check
+        env:
+          RUN: ${{ matrix.id }}
+        run: codeflower-gardener check --plan "$RUNNER_TEMP/plan" --run "$RUN" --result "$RUNNER_TEMP/result"
+
+      - name: Install code flower
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/lutrarutra/codeflower-app/$CODEFLOWER_VERSION/install.sh" \
+            | CODEFLOWER_VERSION="$CODEFLOWER_VERSION" sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Download the sandbox image
+        if: steps.check.outputs.skip != 'true'
+        run: codeflower pull --engine docker
+
+      - name: Run the agent
+        if: steps.check.outputs.skip != 'true'
+        env:
+          RUN: ${{ matrix.id }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          CODEX_API_KEY: ${{ secrets.CODEX_API_KEY }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+        run: |
+          codeflower-gardener agent --plan "$RUNNER_TEMP/plan" --run "$RUN" \
+            --result "$RUNNER_TEMP/result" --work "$RUNNER_TEMP/work"
+
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: gardener-result-${{ matrix.id }}
+          path: ${{ runner.temp }}/result
+          retention-days: 7
+          if-no-files-found: ignore
+
+  publish:
+    needs: [plan, agent]
+    if: always() && needs.plan.outputs.any == 'true'
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.runs) }}
+    steps:
+      - id: app
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.GARDENER_CLIENT_ID }}
+          private-key: ${{ secrets.GARDENER_APP_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+
+      # Pushes with the App's token, so the repository's CI runs on them. The
+      # App has no workflows permission: it cannot change CI.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ matrix.ref }}
+          fetch-depth: 0
+          token: ${{ steps.app.outputs.token }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: gardener-plan
+          path: ${{ runner.temp }}/plan
+
+      - uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: gardener-result-${{ matrix.id }}
+          path: ${{ runner.temp }}/result
+
+      - name: Install codeflower-gardener
+        run: |
+          case "$(uname -m)" in x86_64) arch=amd64 ;; aarch64|arm64) arch=arm64 ;; *) echo "::error::unsupported runner $(uname -m)"; exit 1 ;; esac
+          base="https://github.com/lutrarutra/codeflower-gardener/releases/download/$GARDENER_VERSION"
+          name="codeflower-gardener-$GARDENER_VERSION-linux-$arch"
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/bin/$name" "$base/$name"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/SHA256SUMS" "$base/SHA256SUMS"
+          (cd "$RUNNER_TEMP/bin" && grep " $name\$" "$RUNNER_TEMP/SHA256SUMS" | sha256sum -c -)
+          mv "$RUNNER_TEMP/bin/$name" "$RUNNER_TEMP/bin/codeflower-gardener"
+          chmod +x "$RUNNER_TEMP/bin/codeflower-gardener"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Publish
+        env:
+          GARDENER_TOKEN: ${{ steps.app.outputs.token }}
+          RUN: ${{ matrix.id }}
+          BOT: ${{ needs.plan.outputs.bot }}
+        run: |
+          codeflower-gardener publish --plan "$RUNNER_TEMP/plan" --run "$RUN" \
+            --result "$RUNNER_TEMP/result" --bot "$BOT"

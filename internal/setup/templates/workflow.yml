@@ -1,0 +1,36 @@
+# codeflower-gardener: scheduled tasks, issue runs and pull request follow-ups,
+# set up in .github/codeflower-gardener.yml. See
+# https://github.com/lutrarutra/codeflower-gardener
+name: gardener
+
+on:
+  # Hourly; the config decides which tasks are due.
+  schedule:
+    - cron: "{{.Minute}} * * * *"
+  workflow_dispatch:
+    inputs:
+      task:
+        description: A task to run now, or doctor to check the setup
+        required: true
+        default: doctor
+  issues:
+    types: [labeled]
+  issue_comment:
+    types: [created]
+  pull_request_review:
+    types: [submitted]
+
+permissions:
+  contents: read
+
+jobs:
+  gardener:
+    # Leave out comments and labels that are not for the gardener without
+    # starting it. Keep these in step with trigger and issues.label in the config.
+    if: >-
+      (github.event_name != 'issue_comment' || contains(github.event.comment.body, '{{.Trigger}}')) &&
+      (github.event_name != 'issues' || github.event.label.name == '{{.Label}}')
+    uses: lutrarutra/codeflower-gardener/.github/workflows/gardener.yml@{{.Major}}
+    with:
+      task: ${{"{{"}} inputs.task {{"}}"}}
+    secrets: inherit

@@ -1,0 +1,42 @@
+# A monthly security review, an issue runner for bug fixes and features, and
+# follow-ups on the gardener's pull requests.
+version: 1
+
+defaults:
+  agent: claude
+  effort: high
+  max_rounds: 3
+  timeout: 60m
+
+access:
+  permission: write
+
+limits:
+  runs_per_day: 10
+  runs_per_thread: 5
+
+tasks:
+  security:
+    schedule: monthly
+    prompt: .github/gardener/security.md
+    # A report as an issue; a pull request when the agent fixed something.
+    output: issue
+    agent: codex
+    effort: high
+
+issues:
+  enabled: true
+  label: gardener
+  prompt: .github/gardener/issue.md
+  model: opus
+  effort: max
+  max_rounds: 5
+  timeout: 90m
+  # Issue runs cost the most: only maintainers start them.
+  access:
+    permission: maintain
+
+replies:
+  enabled: true
+  max_rounds: 2
+  timeout: 30m

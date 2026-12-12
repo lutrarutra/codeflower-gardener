@@ -1,0 +1,27 @@
+# Keep one important dependency up to date, as codepi does for pi: a check finds
+# a new release, and the agent adapts the code to it.
+version: 1
+
+defaults:
+  agent: claude
+  model: opus
+  effort: high
+  timeout: 90m
+  setup: npm ci
+
+tasks:
+  upgrade-pi:
+    schedule: daily
+    # Prints the newest release at least 48 hours old that is newer than the
+    # one in package.json, or nothing. Its output is {{target}}.
+    check: node scripts/newest-release.mjs @earendil-works/pi-coding-agent --min-age-hours 48
+    prompt: .github/gardener/upgrade-pi.md
+    title: "chore(deps): update pi to {{target}}"
+
+issues:
+  enabled: false
+
+replies:
+  enabled: true
+  effort: medium
+  max_rounds: 2
