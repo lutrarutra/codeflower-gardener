@@ -72,6 +72,9 @@ type Limits struct {
 	RunsPerDay int `yaml:"runs_per_day,omitempty" json:"runs_per_day,omitempty"`
 	// RunsPerThread counts the runs on one issue or pull request.
 	RunsPerThread int `yaml:"runs_per_thread,omitempty" json:"runs_per_thread,omitempty"`
+	// Concurrent is how many of the repository's runs go on at once on the
+	// gardener's machine (default: as many as the machine allows).
+	Concurrent int `yaml:"concurrent,omitempty" json:"concurrent,omitempty"`
 }
 
 // Task is a scheduled task.
@@ -200,7 +203,7 @@ func (c *Config) Validate() error {
 	}
 	checkSettings("defaults", c.Defaults)
 	checkAccess("access", c.Access)
-	if c.Limits.RunsPerDay < 0 || c.Limits.RunsPerThread < 0 {
+	if c.Limits.RunsPerDay < 0 || c.Limits.RunsPerThread < 0 || c.Limits.Concurrent < 0 {
 		add("limits: must not be negative")
 	}
 	if c.Trigger != "" && !strings.HasPrefix(c.Trigger, "@") && !strings.HasPrefix(c.Trigger, "/") {

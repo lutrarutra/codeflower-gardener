@@ -3,69 +3,75 @@ package cli
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
-	"hash/fnv"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
+	"github.com/lutrarutra/codeflower-gardener/internal/appauth"
 	"github.com/lutrarutra/codeflower-gardener/internal/config"
+	"github.com/lutrarutra/codeflower-gardener/internal/github"
+	"github.com/lutrarutra/codeflower-gardener/internal/hostconfig"
 	"github.com/lutrarutra/codeflower-gardener/internal/preflight"
 	"github.com/lutrarutra/codeflower-gardener/internal/setup"
 )
 
 type initOptions struct {
-	repo, org, agent, appName string
-	appID                     int64
-	appKey                    string
-	filesOnly, noPR, yes      bool
-	apiBase, webBase          string
+	repo, org, agent, appName, publicURL string
+	filesOnly, noPR                      bool
+	apiBase, webBase                     string
 }
 
-func initCommand(version string) *cobra.Command {
+func initCommand(path func() (string, error)) *cobra.Command {
 	var o initOptions
 	command := &cobra.Command{
 		Use:   "init",
-		Short: "Set up the gardener in this repository",
-		Long: `Set up the gardener in the repository of the current folder:
+		Short: "Set the gardener up for the repository of this folder",
+		Long: `Set the gardener up, on this machine, for the repository of the current folder:
 
-  1. create the gardener's GitHub App (two clicks in the browser), or reuse
-     one made before, and check that it is installed on the repository;
-  2. ask for the agent and its credential, and check the credential;
-  3. save the App and the credential as the repository's Actions secrets
-     (with gh, as a repository admin);
-  4. write .github/codeflower-gardener.yml and .github/workflows/gardener.yml
-     on a branch and open a pull request with them.
+  1. ask for the address GitHub's webhooks will reach this machine at;
+  2. create the gardener's GitHub App (two clicks in the browser), with its
+     webhook at that address, or reuse the one serve.yml names; and check
+     that it is installed on the repository;
+  3. ask for the agent and how it signs in: an API key (checked, then kept in
+     secrets.env next to serve.yml) or a sign-in in the repository's code
+     flower project (codeflower-gardener login);
+  4. add the repository to serve.yml;
+  5. write .github/codeflower-gardener.yml on a branch and open a pull request
+     with it.
 
---files-only writes the two files and does nothing else.`,
+Nothing is stored in the repository's settings: the App's key and the agents'
+keys stay on this machine. --files-only writes the repository's file and does
+nothing else.`,
+		Args: cobra.NoArgs,
 		RunE: func(command *cobra.Command, _ []string) error {
-			return runInit(command.Context(), o, version, command.InOrStdin(), command.OutOrStdout())
+			return runInit(command.Context(), o, path, command.InOrStdin(), command.OutOrStdout())
 		},
 	}
 	command.Flags().StringVar(&o.repo, "repo", "", "the repository, OWNER/NAME (default: from git)")
+	command.Flags().StringVar(&o.publicURL, "public-url", "", "the https address GitHub's webhooks reach this machine at")
 	command.Flags().StringVar(&o.org, "org", "", "create the App for this organization instead of your account")
 	command.Flags().StringVar(&o.appName, "app-name", "", "the new App's name (default OWNER-gardener)")
-	command.Flags().Int64Var(&o.appID, "app-id", 0, "use this App instead of creating one (with --app-key)")
-	command.Flags().StringVar(&o.appKey, "app-key", "", "the App's private key file (.pem)")
 	command.Flags().StringVar(&o.agent, "agent", "", "the agent: "+strings.Join(config.Agents, ", "))
-	command.Flags().BoolVar(&o.filesOnly, "files-only", false, "only write the config and the workflow")
-	command.Flags().BoolVar(&o.noPR, "no-pr", false, "write the files but do not commit them or open a pull request")
-	command.Flags().StringVar(&o.apiBase, "api-url", env("GITHUB_API_URL", "https://api.github.com"), "GitHub's API")
-	command.Flags().StringVar(&o.webBase, "web-url", env("GITHUB_SERVER_URL", "https://github.com"), "GitHub's site")
+	command.Flags().BoolVar(&o.filesOnly, "files-only", false, "only write the repository's config")
+	command.Flags().BoolVar(&o.noPR, "no-pr", false, "write the config but do not commit it or open a pull request")
+	command.Flags().StringVar(&o.apiBase, "api-url", github.DefaultAPI, "GitHub's API")
+	command.Flags().StringVar(&o.webBase, "web-url", "https://github.com", "GitHub's site")
 	_ = command.Flags().MarkHidden("api-url")
 	_ = command.Flags().MarkHidden("web-url")
 	return command
 }
 
-func runInit(ctx context.Context, o initOptions, version string, stdin io.Reader, out io.Writer) error {
+func runInit(ctx context.Context, o initOptions, path func() (string, error), stdin io.Reader, out io.Writer) error {
 	reader := bufio.NewReader(stdin)
 	ask := func(question, fallback string) string {
 		fmt.Fprintf(out, "%s", question)
@@ -90,7 +96,7 @@ func runInit(ctx context.Context, o initOptions, version string, stdin io.Reader
 		return fmt.Errorf("could not tell the repository from git's origin: pass --repo OWNER/NAME")
 	}
 	owner, _, _ := strings.Cut(o.repo, "/")
-	fmt.Fprintf(out, "Setting up codeflower-gardener in %s.\n\n", o.repo)
+	fmt.Fprintf(out, "Setting up codeflower-gardener for %s.\n\n", o.repo)
 
 	if o.agent == "" {
 		o.agent = ask("Agent ("+strings.Join(config.Agents, ", ")+")", "claude")
@@ -98,27 +104,45 @@ func runInit(ctx context.Context, o initOptions, version string, stdin io.Reader
 	if !contains(config.Agents, o.agent) {
 		return fmt.Errorf("agent %q: choose one of %s", o.agent, strings.Join(config.Agents, ", "))
 	}
-	data := setup.FileData{Agent: o.agent, Trigger: config.DefaultTrigger, Label: config.DefaultLabel, Minute: minuteFor(o.repo), Major: majorVersion(version)}
+	data := setup.FileData{Agent: o.agent, Trigger: config.DefaultTrigger, Label: config.DefaultLabel}
+	var signIn bool
 
 	if !o.filesOnly {
 		if _, err := exec.LookPath("gh"); err != nil {
-			return fmt.Errorf("init needs the GitHub CLI (gh), signed in as an admin of %s; or use --files-only and set the secrets by hand (see the README)", o.repo)
+			return fmt.Errorf("init needs the GitHub CLI (gh), signed in with write access to %s; or use --files-only", o.repo)
 		}
-		admin, err := ghOutput("api", "repos/"+o.repo, "--jq", ".permissions.admin")
+		file, err := path()
 		if err != nil {
-			return fmt.Errorf("gh cannot read %s: %w", o.repo, err)
+			return err
 		}
-		if admin != "true" {
-			return fmt.Errorf("setting %s's secrets needs an admin of the repository", o.repo)
+		host, err := loadOrNewHost(file)
+		if err != nil {
+			return err
 		}
 
-		// 1. The App.
-		app, err := chooseApp(ctx, o, owner, ask, out)
+		// 1. Where GitHub reaches this machine.
+		if o.publicURL == "" {
+			o.publicURL = host.PublicURL
+		}
+		if o.publicURL == "" {
+			fmt.Fprintln(out, "GitHub sends the App's webhooks to an https address that reaches this machine:")
+			fmt.Fprintln(out, "a tunnel (Tailscale Funnel, a Cloudflare tunnel, ngrok) or a reverse proxy to")
+			fmt.Fprintf(out, "%s. No inbound port is needed with a tunnel. See the README.\n", host.ListenAddress())
+			o.publicURL = ask("Public address (https://…)", "")
+		}
+		if u, err := url.Parse(o.publicURL); err != nil || u.Scheme != "https" || u.Host == "" {
+			return fmt.Errorf("%q is not an https:// address", o.publicURL)
+		}
+		host.PublicURL = strings.TrimSuffix(o.publicURL, "/")
+		hookURL := host.PublicURL + "/webhook"
+
+		// 2. The App.
+		app, slug, appURL, err := chooseApp(ctx, o, host, owner, hookURL, out)
 		if err != nil {
 			return err
 		}
 		for {
-			installed, granted, err := setup.Installation(ctx, o.apiBase, o.repo, app.ID, []byte(app.PEM))
+			installed, granted, err := app.Installation(ctx, o.repo)
 			if err != nil {
 				return fmt.Errorf("checking the App's installation: %w", err)
 			}
@@ -126,10 +150,10 @@ func runInit(ctx context.Context, o initOptions, version string, stdin io.Reader
 				if missing := setup.MissingPermissions(granted); len(missing) > 0 {
 					return fmt.Errorf("the App's installation lacks %s: accept its new permissions in the repository's Settings → GitHub Apps", strings.Join(missing, ", "))
 				}
-				fmt.Fprintf(out, "The App %s is installed on %s.\n\n", app.Slug, o.repo)
+				fmt.Fprintf(out, "The App %s is installed on %s.\n\n", slug, o.repo)
 				break
 			}
-			install := app.HTMLURL + "/installations/new"
+			install := appURL + "/installations/new"
 			fmt.Fprintf(out, "Install the App on %s: %s\n", o.repo, install)
 			openBrowser(install)
 			if answer := ask("Press Enter when it is installed (q to stop)", ""); answer == "q" {
@@ -137,31 +161,22 @@ func runInit(ctx context.Context, o initOptions, version string, stdin io.Reader
 			}
 		}
 
-		// 2. The agent's credential.
-		credential, value, err := askCredential(ctx, o.agent, ask, reader, out)
+		// 3. The agent's sign-in.
+		signIn, err = askCredential(ctx, o.agent, host, ask, reader, out)
 		if err != nil {
 			return err
 		}
 
-		// 3. Secrets.
-		fmt.Fprintln(out, "Saving the repository's Actions secrets…")
-		if app.ClientID == "" {
-			return fmt.Errorf("GitHub did not give the App's client ID")
-		}
-		if _, err := ghInput("", "variable", "set", "GARDENER_CLIENT_ID", "--repo", o.repo, "--body", app.ClientID); err != nil {
+		// 4. serve.yml.
+		host.AddRepo(o.repo)
+		if err := host.Save(); err != nil {
 			return err
 		}
-		if _, err := ghInput(app.PEM, "secret", "set", "GARDENER_APP_KEY", "--repo", o.repo); err != nil {
-			return err
-		}
-		if _, err := ghInput(value, "secret", "set", credential, "--repo", o.repo); err != nil {
-			return err
-		}
+		fmt.Fprintf(out, "Saved %s.\n", host.Path())
 		_, _ = ghOutput("label", "create", config.DefaultLabel, "--repo", o.repo, "--color", "2da44e", "--description", "Work for codeflower-gardener", "--force")
-		fmt.Fprintf(out, "Saved GARDENER_CLIENT_ID (variable), GARDENER_APP_KEY and %s.\n\n", credential)
 	}
 
-	// 4. The files.
+	// 5. The repository's config.
 	contents, err := setup.Files(data)
 	if err != nil {
 		return err
@@ -182,8 +197,9 @@ func runInit(ctx context.Context, o initOptions, version string, stdin io.Reader
 		written = append(written, path)
 		fmt.Fprintf(out, "Wrote %s.\n", path)
 	}
+	next := nextSteps(o.repo, signIn)
 	if o.filesOnly || o.noPR || len(written) == 0 {
-		fmt.Fprintln(out, "\nCommit the files to the default branch, then run the gardener workflow with the task doctor to check the setup.")
+		fmt.Fprintf(out, "\nCommit %s to the default branch.%s", config.Path, next)
 		return nil
 	}
 	branch := "gardener/setup"
@@ -193,67 +209,108 @@ func runInit(ctx context.Context, o initOptions, version string, stdin io.Reader
 			return err
 		}
 	}
-	url, err := ghOutput("pr", "create", "--repo", o.repo, "--head", branch, "--title", "Set up codeflower-gardener",
-		"--body", "Adds codeflower-gardener's config and workflow. After merging, run the gardener workflow with the task `doctor` (Actions → gardener → Run workflow) to check the setup, then label an issue `"+config.DefaultLabel+"` to try it.")
+	prURL, err := ghOutput("pr", "create", "--repo", o.repo, "--head", branch, "--title", "Set up codeflower-gardener",
+		"--body", "Adds codeflower-gardener's config. After merging, label an issue `"+config.DefaultLabel+"` or mention "+config.DefaultTrigger+" on it to try it.")
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "\nOpened %s\nMerge it, then run the gardener workflow with the task doctor to check the setup.\n", url)
+	fmt.Fprintf(out, "\nOpened %s: merge it.%s", prURL, next)
 	return nil
 }
 
-func chooseApp(ctx context.Context, o initOptions, owner string, ask func(string, string) string, out io.Writer) (setup.App, error) {
-	if o.appID != 0 {
-		if o.appKey == "" {
-			return setup.App{}, fmt.Errorf("--app-id needs --app-key")
-		}
-		key, err := os.ReadFile(o.appKey)
-		if err != nil {
-			return setup.App{}, err
-		}
-		return setup.Describe(ctx, o.apiBase, o.appID, key)
+func nextSteps(repo string, signIn bool) string {
+	var b strings.Builder
+	b.WriteString("\n\nThen, on this machine:\n")
+	step := 1
+	if signIn {
+		fmt.Fprintf(&b, "  %d. codeflower-gardener login %s    (sign the agent in)\n", step, repo)
+		step++
 	}
-	saved, _ := setup.SavedApps()
-	if len(saved) > 0 {
-		fmt.Fprintln(out, "Apps you created with init before:")
-		for index, app := range saved {
-			fmt.Fprintf(out, "  %d. %s (id %d)\n", index+1, app.Slug, app.ID)
+	fmt.Fprintf(&b, "  %d. start the tunnel (or proxy) to the listen address, then: codeflower-gardener serve\n", step)
+	fmt.Fprintf(&b, "  %d. codeflower-gardener doctor    (checks everything)\n", step+1)
+	return b.String()
+}
+
+// loadOrNewHost reads serve.yml, or starts one.
+func loadOrNewHost(file string) (*hostconfig.Config, error) {
+	if _, err := os.Stat(file); err == nil {
+		return hostconfig.Load(file)
+	}
+	host := &hostconfig.Config{}
+	host.SetPath(file)
+	return host, nil
+}
+
+// chooseApp reuses the App serve.yml names, pointing its webhook at hookURL,
+// or creates one.
+func chooseApp(ctx context.Context, o initOptions, host *hostconfig.Config, owner, hookURL string, out io.Writer) (*appauth.App, string, string, error) {
+	if host.App.ID != 0 {
+		key, err := os.ReadFile(host.KeyFile())
+		if err != nil {
+			return nil, "", "", fmt.Errorf("the App's key: %w", err)
 		}
-		choice := ask("Use one (number), or n for a new App", "1")
-		if number, err := strconv.Atoi(choice); err == nil && number >= 1 && number <= len(saved) {
-			return saved[number-1], nil
+		app := &appauth.App{ID: host.App.ID, Key: key, API: o.apiBase}
+		identity, err := app.Describe(ctx)
+		if err != nil {
+			return nil, "", "", err
 		}
+		if hook, err := app.Hook(ctx); err == nil && hook.URL != hookURL {
+			if err := app.SetHookURL(ctx, hookURL); err != nil {
+				return nil, "", "", fmt.Errorf("pointing the App's webhook at %s: %w", hookURL, err)
+			}
+			fmt.Fprintf(out, "Pointed the App's webhook at %s.\n", hookURL)
+		}
+		fmt.Fprintf(out, "Using the App %s from %s.\n", identity.Slug, host.Path())
+		return app, identity.Slug, identity.HTMLURL, nil
 	}
 	name := o.appName
 	if name == "" {
 		name = setup.DefaultAppName(firstNonEmpty(o.org, owner))
 	}
 	fmt.Fprintf(out, "Creating the App %q: confirm it on GitHub (you can rename it there).\n", name)
-	app, err := setup.CreateApp(ctx, name, o.org, o.apiBase, o.webBase, func(url string) {
+	created, err := setup.CreateApp(ctx, name, o.org, hookURL, o.apiBase, o.webBase, func(url string) {
 		fmt.Fprintf(out, "If no browser opens, open %s\n", url)
 		openBrowser(url)
 	})
 	if err != nil {
-		return setup.App{}, err
+		return nil, "", "", err
 	}
-	path, err := setup.SaveApp(app)
+	section, err := setup.SaveApp(created, filepath.Dir(host.Path()))
 	if err != nil {
-		return setup.App{}, err
+		return nil, "", "", err
 	}
-	fmt.Fprintf(out, "Created %s (id %d); its key is in %s.\n", app.Slug, app.ID, path)
-	return app, nil
+	host.App = section
+	fmt.Fprintf(out, "Created %s (id %d); its key and webhook secret are in %s.\n", created.Slug, created.ID, filepath.Join(filepath.Dir(host.Path()), "apps"))
+	return &appauth.App{ID: created.ID, Key: []byte(created.PEM), API: o.apiBase}, created.Slug, created.HTMLURL, nil
 }
 
-// askCredential asks for the agent's secret (or takes it from the
-// environment) and checks it with the provider before anything is saved.
-func askCredential(ctx context.Context, agent string, ask func(string, string) string, reader *bufio.Reader, out io.Writer) (string, string, error) {
+// askCredential asks how the agent signs in: an API key, checked with the
+// provider and kept in secrets.env, or the repository's project (true: the
+// user signs in with `codeflower-gardener login`).
+func askCredential(ctx context.Context, agent string, host *hostconfig.Config, ask func(string, string) string, reader *bufio.Reader, out io.Writer) (bool, error) {
 	credentials := preflight.Credentials[agent]
-	choice := credentials[0]
-	if len(credentials) > 1 && agent == "claude" {
-		answer := ask("Claude Code: sign in with an API key (k) or a subscription token from `claude setup-token` (s)", "k")
-		if strings.HasPrefix(strings.ToLower(answer), "s") {
-			choice = credentials[1]
+	secrets, err := hostconfig.ReadSecrets(host.SecretsFile())
+	if err != nil {
+		return false, err
+	}
+	for _, credential := range credentials {
+		if secrets[credential.Variable] != "" {
+			fmt.Fprintf(out, "%s has %s already.\n\n", host.SecretsFile(), credential.Variable)
+			return false, nil
 		}
+	}
+	options := "an API key (k), or a sign-in in the repository's project, where a subscription works (s)"
+	if agent == "claude" {
+		options = "an API key (k), a token from `claude setup-token` (t), or a sign-in in the repository's project (s)"
+	}
+	answer := strings.ToLower(ask(agent+" signs in with "+options, "k"))
+	if strings.HasPrefix(answer, "s") {
+		fmt.Fprintln(out)
+		return true, nil
+	}
+	choice := credentials[0]
+	if strings.HasPrefix(answer, "t") && len(credentials) > 1 {
+		choice = credentials[1]
 	}
 	value := os.Getenv(choice.Variable)
 	if value != "" {
@@ -264,7 +321,7 @@ func askCredential(ctx context.Context, agent string, ask func(string, string) s
 			data, err := term.ReadPassword(int(os.Stdin.Fd()))
 			fmt.Fprintln(out)
 			if err != nil {
-				return "", "", err
+				return false, err
 			}
 			value = string(data)
 		} else {
@@ -274,7 +331,7 @@ func askCredential(ctx context.Context, agent string, ask func(string, string) s
 	}
 	value = strings.TrimSpace(value)
 	if value == "" {
-		return "", "", fmt.Errorf("no %s given", choice.Variable)
+		return false, fmt.Errorf("no %s given", choice.Variable)
 	}
 	checker := &preflight.Checker{Getenv: func(name string) string {
 		if name == choice.Variable {
@@ -283,11 +340,15 @@ func askCredential(ctx context.Context, agent string, ask func(string, string) s
 		return ""
 	}}
 	result := checker.Check(ctx, agent)
-	fmt.Fprintf(out, "%s: %s.\n\n", agent, result.Message)
+	fmt.Fprintf(out, "%s: %s.\n", agent, result.Message)
 	if !result.OK {
-		return "", "", fmt.Errorf("%s", result.Message)
+		return false, errors.New(result.Message)
 	}
-	return choice.Variable, value, nil
+	if err := hostconfig.SetSecret(host.SecretsFile(), choice.Variable, value); err != nil {
+		return false, err
+	}
+	fmt.Fprintf(out, "Saved %s in %s.\n\n", choice.Variable, host.SecretsFile())
+	return false, nil
 }
 
 func gitOutput(directory string, args ...string) (string, error) {
@@ -300,13 +361,8 @@ func gitOutput(directory string, args ...string) (string, error) {
 	return strings.TrimSpace(string(data)), nil
 }
 
-func ghOutput(args ...string) (string, error) { return ghInput("", args...) }
-
-func ghInput(input string, args ...string) (string, error) {
+func ghOutput(args ...string) (string, error) {
 	command := exec.Command("gh", args...)
-	if input != "" {
-		command.Stdin = strings.NewReader(input)
-	}
 	data, err := command.CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("gh %s: %v: %s", args[0], err, strings.TrimSpace(string(data)))
@@ -327,20 +383,6 @@ func repoFromGit(directory string) string {
 		return match[1]
 	}
 	return ""
-}
-
-// minuteFor spreads repositories over the hour.
-func minuteFor(repo string) int {
-	hash := fnv.New32a()
-	hash.Write([]byte(repo))
-	return 5 + int(hash.Sum32()%50)
-}
-
-func majorVersion(version string) string {
-	if match := regexp.MustCompile(`^v(\d+)\.`).FindStringSubmatch(version); match != nil {
-		return "v" + match[1]
-	}
-	return "v0"
 }
 
 func openBrowser(url string) {

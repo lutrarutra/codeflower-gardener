@@ -1,7 +1,8 @@
 VERSION ?= dev
-PLATFORMS := linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64
+# The server runs where Docker or Podman does: Linux (WSL too) and macOS.
+PLATFORMS := linux/amd64 linux/arm64 darwin/amd64 darwin/arm64
 
-.PHONY: test build dist examples versions release
+.PHONY: test build dist examples release
 
 test:
 	go vet ./...
@@ -15,9 +16,9 @@ dist:
 	rm -rf build/dist
 	mkdir -p build/dist
 	for platform in $(PLATFORMS); do \
-	  os=$${platform%/*}; arch=$${platform#*/}; ext=; [ $$os = windows ] && ext=.exe; \
+	  os=$${platform%/*}; arch=$${platform#*/}; \
 	  CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch go build -trimpath -ldflags "-X main.version=$(VERSION)" \
-	    -o build/dist/codeflower-gardener-$(VERSION)-$$os-$$arch$$ext ./cmd/codeflower-gardener || exit 1; \
+	    -o build/dist/codeflower-gardener-$(VERSION)-$$os-$$arch ./cmd/codeflower-gardener || exit 1; \
 	done
 	cd build/dist && sha256sum codeflower-gardener-* > SHA256SUMS
 
@@ -27,20 +28,9 @@ examples:
 	  go run ./cmd/codeflower-gardener validate --repo example/repo $$file >/dev/null || exit 1; \
 	done
 
-# The reusable workflow's GARDENER_VERSION names a release; with
-# VERSION=vX.Y.Z, that one.
-versions:
-	@grep -Eq '^  GARDENER_VERSION: v[0-9]+\.[0-9]+\.[0-9]+$$' .github/workflows/gardener.yml || { echo "GARDENER_VERSION is not set in .github/workflows/gardener.yml"; exit 1; }
-	@if [ "$(VERSION)" != dev ]; then \
-	  grep -q '^  GARDENER_VERSION: $(VERSION)$$' .github/workflows/gardener.yml || { echo "GARDENER_VERSION in .github/workflows/gardener.yml is not $(VERSION): run make release VERSION=$(VERSION)"; exit 1; }; \
-	fi
-
-# Sets GARDENER_VERSION, commits and tags; push main and the tag to release.
+# Tags a release; push the tag to build and publish it.
 release:
 	@case "$(VERSION)" in v*.*.*) ;; *) echo "make release VERSION=vX.Y.Z"; exit 1 ;; esac
-	sed -i.bak -E 's/^  GARDENER_VERSION: .*/  GARDENER_VERSION: $(VERSION)/' .github/workflows/gardener.yml
-	rm .github/workflows/gardener.yml.bak
-	git add .github/workflows/gardener.yml
-	git commit -m "Release $(VERSION)"
+	@test -z "$$(git status --porcelain)" || { echo "commit your changes first"; exit 1; }
 	git tag -a "$(VERSION)" -m "$(VERSION)"
-	@echo "Now: git push origin main $(VERSION)"
+	@echo "Now: git push origin $(VERSION)"

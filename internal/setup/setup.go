@@ -1,33 +1,27 @@
 // Package setup is what `codeflower-gardener init` needs: creating the GitHub
-// App through GitHub's manifest flow, checking that it is installed, and the
-// files a repository gets.
+// App through GitHub's manifest flow, keeping its key and webhook secret,
+// and the file a repository gets.
 package setup
 
 import (
 	"bytes"
 	"context"
-	"crypto"
 	"crypto/rand"
-	"crypto/rsa"
-	"crypto/sha256"
-	"crypto/x509"
 	"embed"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"html"
 	"net"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"text/template"
 	"time"
 
 	"github.com/lutrarutra/codeflower-gardener/internal/github"
+	"github.com/lutrarutra/codeflower-gardener/internal/hostconfig"
 )
 
 //go:embed templates/*
@@ -38,10 +32,6 @@ var templates = template.Must(template.New("").ParseFS(files, "templates/*"))
 // FileData fills the repository's files.
 type FileData struct {
 	Agent, Trigger, Label string
-	// Minute is the workflow's minute past each hour.
-	Minute int
-	// Major is the gardener's major version tag the workflow calls (v0).
-	Major string
 }
 
 // Files are the repository's new files, by path.
@@ -49,7 +39,6 @@ func Files(data FileData) (map[string]string, error) {
 	out := map[string]string{}
 	for path, name := range map[string]string{
 		".github/codeflower-gardener.yml": "config.yml",
-		".github/workflows/gardener.yml":  "workflow.yml",
 	} {
 		var b bytes.Buffer
 		if err := templates.ExecuteTemplate(&b, name, data); err != nil {
@@ -60,32 +49,37 @@ func Files(data FileData) (map[string]string, error) {
 	return out, nil
 }
 
-// App is a GitHub App the gardener acts as.
+// App is the App GitHub's manifest flow creates.
 type App struct {
-	ID int64 `json:"id"`
-	// ClientID is what the workflow signs in with (GARDENER_CLIENT_ID).
+	ID       int64  `json:"id"`
 	ClientID string `json:"client_id"`
 	Slug     string `json:"slug"`
 	HTMLURL  string `json:"html_url"`
 	Owner    struct {
 		Login string `json:"login"`
 	} `json:"owner"`
-	// PEM is the private key.
-	PEM string `json:"pem"`
+	// PEM is the private key, WebhookSecret the secret GitHub signs the
+	// webhook's deliveries with.
+	PEM           string `json:"pem"`
+	WebhookSecret string `json:"webhook_secret"`
 }
 
+// Events are the webhook events the gardener acts on.
+var Events = []string{"issues", "issue_comment", "pull_request_review"}
+
 // Manifest is the App's manifest: the permissions the gardener needs and no
-// more (no workflows permission, no webhook, no events).
-func Manifest(name, redirect string) map[string]any {
+// more (no workflows permission), and the webhook at hookURL with the events
+// it acts on.
+func Manifest(name, redirect, hookURL string) map[string]any {
 	return map[string]any{
 		"name":         name,
 		"url":          "https://github.com/lutrarutra/codeflower-gardener",
-		"description":  "Runs coding agents on this repository from GitHub Actions (codeflower-gardener).",
+		"description":  "Runs coding agents on this repository's issues, pull requests and schedules (codeflower-gardener, self-hosted).",
 		"redirect_url": redirect,
 		"public":       false,
 		"hook_attributes": map[string]any{
-			"url":    "https://github.com/lutrarutra/codeflower-gardener",
-			"active": false,
+			"url":    hookURL,
+			"active": true,
 		},
 		"default_permissions": map[string]string{
 			"contents":      "write",
@@ -93,15 +87,16 @@ func Manifest(name, redirect string) map[string]any {
 			"issues":        "write",
 			"metadata":      "read",
 		},
-		"default_events": []string{},
+		"default_events": Events,
 	}
 }
 
 // CreateApp runs GitHub's App manifest flow: it serves a page on 127.0.0.1
 // that posts the manifest to GitHub, waits for GitHub to send the browser
-// back with a code, and trades the code for the App and its private key.
-// org creates the App for an organization; open shows a URL to the user.
-func CreateApp(ctx context.Context, name, org, apiBase, webBase string, open func(url string)) (App, error) {
+// back with a code, and trades the code for the App, its private key and its
+// webhook secret. org creates the App for an organization; open shows a URL
+// to the user.
+func CreateApp(ctx context.Context, name, org, hookURL, apiBase, webBase string, open func(url string)) (App, error) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return App{}, err
@@ -113,7 +108,7 @@ func CreateApp(ctx context.Context, name, org, apiBase, webBase string, open fun
 		return App{}, err
 	}
 	state := hex.EncodeToString(stateBytes)
-	manifest, _ := json.Marshal(Manifest(name, base+"/callback"))
+	manifest, _ := json.Marshal(Manifest(name, base+"/callback", hookURL))
 	target := webBase + "/settings/apps/new?state=" + state
 	if org != "" {
 		target = fmt.Sprintf("%s/organizations/%s/settings/apps/new?state=%s", webBase, org, state)
@@ -176,60 +171,10 @@ func convert(ctx context.Context, apiBase, code string) (App, error) {
 	client := &github.Client{Base: apiBase}
 	var app App
 	err := client.Do(ctx, http.MethodPost, "/app-manifests/"+code+"/conversions", nil, &app)
-	if err == nil && (app.ID == 0 || app.PEM == "") {
-		err = errors.New("GitHub's answer has no App id or key")
+	if err == nil && (app.ID == 0 || app.PEM == "" || app.WebhookSecret == "") {
+		err = errors.New("GitHub's answer has no App id, key or webhook secret")
 	}
 	return app, err
-}
-
-// JWT is a token that authenticates as the App itself, for ten minutes.
-func JWT(appID int64, privateKey []byte, now time.Time) (string, error) {
-	block, _ := pem.Decode(privateKey)
-	if block == nil {
-		return "", errors.New("the App's key is not a PEM file")
-	}
-	var key *rsa.PrivateKey
-	if parsed, err := x509.ParsePKCS1PrivateKey(block.Bytes); err == nil {
-		key = parsed
-	} else if parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes); err == nil {
-		rsaKey, ok := parsed.(*rsa.PrivateKey)
-		if !ok {
-			return "", errors.New("the App's key is not an RSA key")
-		}
-		key = rsaKey
-	} else {
-		return "", fmt.Errorf("reading the App's key: %w", err)
-	}
-	encode := func(value any) string {
-		data, _ := json.Marshal(value)
-		return base64.RawURLEncoding.EncodeToString(data)
-	}
-	unsigned := encode(map[string]string{"alg": "RS256", "typ": "JWT"}) + "." +
-		encode(map[string]int64{"iat": now.Add(-time.Minute).Unix(), "exp": now.Add(9 * time.Minute).Unix(), "iss": appID})
-	digest := sha256.Sum256([]byte(unsigned))
-	signature, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, digest[:])
-	if err != nil {
-		return "", err
-	}
-	return unsigned + "." + base64.RawURLEncoding.EncodeToString(signature), nil
-}
-
-// Installation reports whether the App is installed on the repository, and
-// the permissions the installation grants.
-func Installation(ctx context.Context, apiBase, repo string, appID int64, privateKey []byte) (bool, map[string]string, error) {
-	token, err := JWT(appID, privateKey, time.Now())
-	if err != nil {
-		return false, nil, err
-	}
-	client := &github.Client{Base: apiBase, Repo: repo, Token: token}
-	var installation struct {
-		Permissions map[string]string `json:"permissions"`
-	}
-	err = client.Do(ctx, http.MethodGet, "/repos/{repo}/installation", nil, &installation)
-	if github.IsNotFound(err) {
-		return false, nil, nil
-	}
-	return err == nil, installation.Permissions, err
 }
 
 // MissingPermissions are the gardener's permissions an installation lacks.
@@ -243,49 +188,19 @@ func MissingPermissions(granted map[string]string) []string {
 	return missing
 }
 
-// SaveApp keeps the App's id, slug and key in the user's config folder, so
-// init in another repository can reuse it.
-func SaveApp(app App) (string, error) {
-	directory, err := AppsDirectory()
-	if err != nil {
-		return "", err
+// SaveApp writes the App's key and webhook secret (0600) to the gardener's
+// config folder and returns the host config's app section, whose paths are
+// relative to that folder.
+func SaveApp(app App, directory string) (hostconfig.App, error) {
+	key := filepath.Join("apps", fmt.Sprintf("%d.pem", app.ID))
+	secret := filepath.Join("apps", fmt.Sprintf("%d.secret", app.ID))
+	if err := hostconfig.WriteFile(filepath.Join(directory, key), []byte(app.PEM)); err != nil {
+		return hostconfig.App{}, err
 	}
-	if err := os.MkdirAll(directory, 0o700); err != nil {
-		return "", err
+	if err := hostconfig.WriteFile(filepath.Join(directory, secret), []byte(app.WebhookSecret+"\n")); err != nil {
+		return hostconfig.App{}, err
 	}
-	path := filepath.Join(directory, app.Slug+".json")
-	data, _ := json.MarshalIndent(app, "", "  ")
-	return path, os.WriteFile(path, data, 0o600)
-}
-
-// SavedApps are the Apps init created before.
-func SavedApps() ([]App, error) {
-	directory, err := AppsDirectory()
-	if err != nil {
-		return nil, err
-	}
-	paths, _ := filepath.Glob(filepath.Join(directory, "*.json"))
-	var apps []App
-	for _, path := range paths {
-		data, err := os.ReadFile(path)
-		if err != nil {
-			continue
-		}
-		var app App
-		if json.Unmarshal(data, &app) == nil && app.ID != 0 && app.PEM != "" {
-			apps = append(apps, app)
-		}
-	}
-	return apps, nil
-}
-
-// AppsDirectory is where SaveApp keeps Apps.
-func AppsDirectory() (string, error) {
-	base, err := os.UserConfigDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(base, "codeflower-gardener", "apps"), nil
+	return hostconfig.App{ID: app.ID, ClientID: app.ClientID, Key: key, WebhookSecret: secret}, nil
 }
 
 // DefaultAppName is a name for a new App: GitHub App names are unique, so it
@@ -296,19 +211,4 @@ func DefaultAppName(owner string) string {
 		name = strings.TrimRight(owner[:34-len("-gardener")], "-") + "-gardener"
 	}
 	return name
-}
-
-// Describe reads an App's slug, page and owner with its own token.
-func Describe(ctx context.Context, apiBase string, appID int64, privateKey []byte) (App, error) {
-	token, err := JWT(appID, privateKey, time.Now())
-	if err != nil {
-		return App{}, err
-	}
-	client := &github.Client{Base: apiBase, Token: token}
-	var app App
-	if err := client.Do(ctx, http.MethodGet, "/app", nil, &app); err != nil {
-		return App{}, fmt.Errorf("reading App %d with its key: %w", appID, err)
-	}
-	app.PEM = string(privateKey)
-	return app, nil
 }

@@ -1,17 +1,20 @@
 // Package plan decides what the gardener does about an event: which scheduled
-// tasks are due, whether a label, comment or review starts an issue or reply
-// run, and who may start them. It writes a folder per run (run.json, the
-// prompt's source and the context files) for the agent and publish jobs.
+// tasks are due, whether a label, comment or review starts a chat or
+// continues one, and who may ask. It returns the runs for the queue; the
+// worker carries them out.
 package plan
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/lutrarutra/codeflower-gardener/internal/access"
+	"github.com/lutrarutra/codeflower-gardener/internal/chats"
 	"github.com/lutrarutra/codeflower-gardener/internal/config"
 	"github.com/lutrarutra/codeflower-gardener/internal/event"
 	"github.com/lutrarutra/codeflower-gardener/internal/github"
@@ -36,7 +39,12 @@ type API interface {
 	ReactIssue(ctx context.Context, number int, content string) error
 }
 
-// Labels the gardener uses.
+// Chats finds the gardener's chats; *chats.Store has it.
+type Chats interface {
+	Get(repo, id string) (*chats.Chat, error)
+}
+
+// Labels and branches the gardener uses.
 const (
 	// NeedsDecision on a gardener PR keeps scheduled runs from replacing it.
 	NeedsDecision = "gardener:needs-decision"
@@ -44,18 +52,15 @@ const (
 	BranchPrefix = "gardener/"
 )
 
-// Planner plans the runs for one event.
+// Planner plans the runs for one repository's events.
 type Planner struct {
 	API API
 	// Repo is OWNER/NAME.
 	Repo string
 	// Bot is the gardener's login (APP-SLUG[bot]); its comments count
-	// towards the limits, and only its pull requests are answered.
-	Bot string
-	// RunURL is the workflow run's page, linked from acknowledgements.
-	RunURL string
-	// Out is the folder runs are written to.
-	Out string
+	// towards the limits, and only its pull requests are followed up.
+	Bot   string
+	Chats Chats
 	// Checker tests credentials.
 	Checker *preflight.Checker
 	Now     func() time.Time
@@ -65,10 +70,9 @@ type Planner struct {
 // Result is the plan.
 type Result struct {
 	Runs []run.Run
-	// Notes say what was decided and why, for the job summary.
+	// Notes say what was decided and why.
 	Notes []string
-	// Failures make the plan job fail after writing the runs that can go
-	// ahead: a scheduled or dispatched task that cannot start.
+	// Failures are scheduled or dispatched tasks that cannot start.
 	Failures []string
 }
 
@@ -76,7 +80,7 @@ func (p *Planner) note(result *Result, format string, args ...any) {
 	line := fmt.Sprintf(format, args...)
 	result.Notes = append(result.Notes, line)
 	if p.Log != nil {
-		fmt.Fprintln(p.Log, line)
+		fmt.Fprintf(p.Log, "%s: %s\n", p.Repo, line)
 	}
 }
 
@@ -91,7 +95,6 @@ type state struct {
 func (p *Planner) Plan(ctx context.Context, e event.Event) (Result, error) {
 	var result Result
 	if e.Kind == event.Unsupported {
-		p.note(&result, "Nothing to do for this event.")
 		return result, nil
 	}
 	if e.Kind != event.Schedule && e.Kind != event.Dispatch && e.Sender.IsBot() {
@@ -104,10 +107,12 @@ func (p *Planner) Plan(ctx context.Context, e event.Event) (Result, error) {
 	}
 	data, err := p.API.File(ctx, config.Path, repository.DefaultBranch)
 	if github.IsNotFound(err) {
-		if e.Kind == event.Schedule || e.Kind == event.Dispatch {
+		if e.Kind == event.Dispatch {
 			return result, fmt.Errorf("%s is missing on %s", config.Path, repository.DefaultBranch)
 		}
-		p.note(&result, "No %s on %s: nothing to do.", config.Path, repository.DefaultBranch)
+		if e.Kind != event.Schedule {
+			p.note(&result, "No %s on %s: nothing to do.", config.Path, repository.DefaultBranch)
+		}
 		return result, nil
 	}
 	if err != nil {
@@ -115,21 +120,17 @@ func (p *Planner) Plan(ctx context.Context, e event.Event) (Result, error) {
 	}
 	cfg, err := config.Parse(data)
 	if err != nil {
-		return result, err
+		return result, fmt.Errorf("%s on %s: %w", config.Path, repository.DefaultBranch, err)
 	}
 	s := &state{config: cfg, base: repository.DefaultBranch, roles: &prompt.Roles{Lookup: p.API.Permission}}
 
 	switch e.Kind {
 	case event.Schedule:
-		now := p.Now()
 		for _, name := range cfg.TaskNames() {
 			schedule, _ := config.ParseSchedule(cfg.Tasks[name].Schedule)
-			if schedule.Slot(p.Repo, name).DueInHour(now) {
+			if schedule.Slot(p.Repo, name).DueBetween(e.Since, p.Now()) {
 				p.planTask(ctx, s, name, false, &result)
 			}
-		}
-		if len(result.Runs) == 0 && len(result.Failures) == 0 {
-			p.note(&result, "No task is due in this hour.")
 		}
 	case event.Dispatch:
 		switch {
@@ -150,7 +151,7 @@ func (p *Planner) Plan(ctx context.Context, e event.Event) (Result, error) {
 		}
 	case event.IssueComment:
 		if !event.Mentions(e.Body, cfg.TriggerPhrase()) {
-			p.note(&result, "The comment does not mention %s.", cfg.TriggerPhrase())
+			// Not for the gardener: most comments are not.
 		} else if !cfg.IssuesEnabled() {
 			p.note(&result, "Issue runs are off (`issues.enabled` in %s).", config.Path)
 		} else {
@@ -159,18 +160,30 @@ func (p *Planner) Plan(ctx context.Context, e event.Event) (Result, error) {
 	case event.PRComment, event.PRReview:
 		err = p.planReplyEvent(ctx, s, e, &result)
 	}
+	for index := range result.Runs {
+		result.Runs[index].Concurrent = cfg.Limits.Concurrent
+	}
 	return result, err
 }
 
+// stamp names a scheduled run's chat.
+func stamp(t time.Time) string { return t.UTC().Format("20060102-1504") }
+
+// runID names a run: its chat and when it was planned.
+func (p *Planner) runID(chat string) string {
+	return fmt.Sprintf("%s-%d", chat, p.Now().UnixNano()/int64(time.Millisecond))
+}
+
 // planTask adds a scheduled or dispatched task's run, unless an open pull
-// request already holds its work.
+// request already holds its work. Each run is a new chat.
 func (p *Planner) planTask(ctx context.Context, s *state, name string, forced bool, result *Result) {
 	task := s.config.Tasks[name]
 	settings := s.config.TaskSettings(name)
 	branch := BranchPrefix + name
+	chat := "task-" + name + "-" + stamp(p.Now())
 	r := run.Run{
-		ID: "task-" + name, Kind: run.KindTask, Task: name, Ref: s.base, Base: s.base, Branch: branch,
-		Settings: settings, Check: task.Check, Output: task.TaskOutput(), Title: task.Title, RunURL: p.RunURL,
+		ID: p.runID(chat), Repo: p.Repo, Kind: run.KindTask, Chat: chat, Task: name, Base: s.base, Ref: s.base, Branch: branch,
+		Settings: settings, Check: task.Check, Output: task.TaskOutput(), Title: task.Title,
 	}
 	open, err := p.API.PullRequests(ctx, branch, "open")
 	if err != nil {
@@ -188,7 +201,7 @@ func (p *Planner) planTask(ctx context.Context, s *state, name string, forced bo
 			return
 		}
 		if m, ok := marker.Find(pr.Body); ok {
-			r.Target = m.Target // the agent job skips this target again
+			r.Target = m.Target // the worker skips this target again
 		}
 	}
 	if task.Check != "" && !forced {
@@ -213,15 +226,32 @@ func (p *Planner) planTask(ctx context.Context, s *state, name string, forced bo
 		result.Failures = append(result.Failures, fmt.Sprintf("task %s: reading its prompt %s: %v", name, task.Prompt, err))
 		return
 	}
-	if err := p.write(r, string(text), nil); err != nil {
-		result.Failures = append(result.Failures, fmt.Sprintf("task %s: %v", name, err))
-		return
-	}
+	r.Source = string(text)
 	p.note(result, "Task %s: runs with %s.", name, describe(settings))
 	result.Runs = append(result.Runs, r)
 }
 
-// planIssue adds an issue run for a label or a mention on an issue.
+// chat reads a chat that was started, or nil.
+func (p *Planner) chat(id string) *chats.Chat {
+	if p.Chats == nil {
+		return nil
+	}
+	chat, err := p.Chats.Get(p.Repo, id)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) && p.Log != nil {
+			fmt.Fprintf(p.Log, "%s: chat %s: %v\n", p.Repo, id, err)
+		}
+		return nil
+	}
+	if !chat.Started() {
+		return nil
+	}
+	return chat
+}
+
+// planIssue adds a run for a label or a mention on an issue: it continues
+// the issue's chat (on its pull request when there is one open), or starts
+// it.
 func (p *Planner) planIssue(ctx context.Context, s *state, e event.Event, result *Result) error {
 	issue, err := p.API.Issue(ctx, e.Number)
 	if err != nil {
@@ -241,13 +271,32 @@ func (p *Planner) planIssue(ctx context.Context, s *state, e event.Event, result
 		return err
 	}
 	if len(open) > 0 {
-		// The work is on its pull request already: continue it there, with
-		// the issue's discussion as well.
+		// The work is on its pull request: continue it there.
 		p.note(result, "Issue #%d already has #%d: continuing there.", issue.Number, open[0].Number)
 		return p.planReply(ctx, s, e, open[0].Number, result)
 	}
 	if ok, err := p.withinLimits(ctx, s, issue.Number, result); err != nil || !ok {
 		return err
+	}
+	chatID := fmt.Sprintf("issue-%d", issue.Number)
+	if chat := p.chat(chatID); chat != nil {
+		// Answers to the agent's questions, or more to do: the same chat
+		// goes on, from the default branch.
+		settings := p.followUpSettings(s, chat)
+		if !p.credentialsReady(ctx, settings.Agent, issue.Number, result) {
+			return nil
+		}
+		r := run.Run{
+			ID: p.runID(chatID), Repo: p.Repo, Kind: run.KindFollowUp, Chat: chatID, Issue: issue.Number, Base: s.base, Ref: s.base,
+			Branch: branch, Settings: settings, Title: issue.Title, Senders: []string{e.Sender.Login}, Thread: issue.Number,
+			Request: p.labelledAgain(e),
+		}
+		if err := p.acknowledge(ctx, &r, e); err != nil {
+			return err
+		}
+		p.note(result, "Issue #%d: continues its chat with %s, for @%s.", issue.Number, describe(settings), e.Sender.Login)
+		result.Runs = append(result.Runs, r)
+		return nil
 	}
 	settings := s.config.IssueSettings()
 	if !p.credentialsReady(ctx, settings.Agent, issue.Number, result) {
@@ -266,22 +315,41 @@ func (p *Planner) planIssue(ctx context.Context, s *state, e event.Event, result
 		return err
 	}
 	r := run.Run{
-		ID: fmt.Sprintf("issue-%d", issue.Number), Kind: run.KindIssue, Issue: issue.Number, Ref: s.base, Base: s.base,
-		Branch: branch, Settings: settings, Title: issue.Title, Sender: e.Sender.Login, Thread: issue.Number, RunURL: p.RunURL,
-	}
-	files := map[string]string{
-		"issue.md":  prompt.RenderIssue(ctx, issue, s.roles),
-		"thread.md": prompt.RenderThread(ctx, fmt.Sprintf("Discussion on issue #%d", issue.Number), prompt.CommentEntries(comments, 0), s.roles),
+		ID: p.runID(chatID), Repo: p.Repo, Kind: run.KindIssue, Chat: chatID, Issue: issue.Number, Base: s.base, Ref: s.base,
+		Branch: branch, Settings: settings, Title: issue.Title, Senders: []string{e.Sender.Login}, Thread: issue.Number, Source: extra,
+		Files: map[string]string{
+			"issue.md":  prompt.RenderIssue(ctx, issue, s.roles),
+			"thread.md": prompt.RenderThread(ctx, fmt.Sprintf("Discussion on issue #%d", issue.Number), prompt.CommentEntries(comments, 0), s.roles),
+		},
 	}
 	if err := p.acknowledge(ctx, &r, e); err != nil {
 		return err
 	}
-	if err := p.write(r, extra, files); err != nil {
-		return err
-	}
-	p.note(result, "Issue #%d: runs with %s, for @%s.", issue.Number, describe(settings), e.Sender.Login)
+	p.note(result, "Issue #%d: starts a chat with %s, for @%s.", issue.Number, describe(settings), e.Sender.Login)
 	result.Runs = append(result.Runs, r)
 	return nil
+}
+
+// labelledAgain is what a follow-up says when it was started by a label, not
+// a comment.
+func (p *Planner) labelledAgain(e event.Event) string {
+	if e.Kind != event.IssueLabeled {
+		return ""
+	}
+	return fmt.Sprintf("@%s labelled issue #%d again: continue the work, taking its latest discussion into account.", e.Sender.Login, e.Number)
+}
+
+// followUpSettings are a follow-up's settings: the chat's agent, model and
+// effort, then replies, the chat's task or issue settings, and defaults.
+func (p *Planner) followUpSettings(s *state, chat *chats.Chat) config.Settings {
+	var origin config.Settings
+	if chat.Task != "" && s.config.Tasks[chat.Task] != nil {
+		origin = s.config.Tasks[chat.Task].Settings
+	} else if chat.Issue > 0 && s.config.Issues != nil {
+		origin = s.config.Issues.Settings
+	}
+	origin.Agent, origin.Model, origin.Effort = first(chat.Agent, origin.Agent), first(chat.Model, origin.Model), first(chat.Effort, origin.Effort)
+	return s.config.ReplySettings(origin)
 }
 
 // planReplyEvent handles a comment or review on a pull request.
@@ -298,13 +366,14 @@ func (p *Planner) planReplyEvent(ctx context.Context, s *state, e event.Event, r
 		}
 	}
 	if !asked {
-		p.note(result, "Not a request for the gardener (no %s).", trigger)
 		return nil
 	}
 	return p.planReply(ctx, s, e, e.Number, result)
 }
 
-// planReply adds a reply run on a gardener pull request.
+// planReply adds a run on a gardener pull request: it continues the chat
+// that made it, or, when that chat is gone, starts one that reads the pull
+// request's discussion.
 func (p *Planner) planReply(ctx context.Context, s *state, e event.Event, number int, result *Result) error {
 	if !s.config.RepliesEnabled() {
 		p.note(result, "Replies are off (`replies.enabled` in %s).", config.Path)
@@ -336,8 +405,35 @@ func (p *Planner) planReply(ctx context.Context, s *state, e event.Event, number
 	if ok, err := p.withinLimits(ctx, s, number, result); err != nil || !ok {
 		return err
 	}
-	// The pull request's agent, model and effort; the rest from its task or
-	// the issue settings, replies and defaults.
+
+	// The chat that made the pull request, or one a lost chat was replaced
+	// with.
+	var chat *chats.Chat
+	if m.Chat != "" {
+		chat = p.chat(m.Chat)
+	}
+	if chat == nil {
+		chat = p.chat(fmt.Sprintf("pr-%d", number))
+	}
+	if chat != nil {
+		settings := p.followUpSettings(s, chat)
+		if !p.credentialsReady(ctx, settings.Agent, number, result) {
+			return nil
+		}
+		r := run.Run{
+			ID: p.runID(chat.ID), Repo: p.Repo, Kind: run.KindFollowUp, Chat: chat.ID, Task: m.Task, Issue: m.Issue, PR: number,
+			Base: s.base, Ref: pr.Head.Ref, Branch: pr.Head.Ref, Settings: settings, Target: m.Target,
+			Senders: []string{e.Sender.Login}, Thread: number, Request: p.labelledAgain(e),
+		}
+		if err := p.acknowledge(ctx, &r, e); err != nil {
+			return err
+		}
+		p.note(result, "#%d: continues chat %s with %s, for @%s.", number, chat.ID, describe(settings), e.Sender.Login)
+		result.Runs = append(result.Runs, r)
+		return nil
+	}
+
+	// No chat: a new one that reads what happened from files.
 	var origin config.Settings
 	if m.Kind == run.KindTask && s.config.Tasks[m.Task] != nil {
 		origin = s.config.Tasks[m.Task].Settings
@@ -349,7 +445,6 @@ func (p *Planner) planReply(ctx context.Context, s *state, e event.Event, number
 	if !p.credentialsReady(ctx, settings.Agent, number, result) {
 		return nil
 	}
-
 	files := map[string]string{"pr.md": prompt.RenderPR(pr)}
 	if m.Kind == run.KindTask && s.config.Tasks[m.Task] != nil {
 		if text, err := p.API.File(ctx, s.config.Tasks[m.Task].Prompt, s.base); err == nil {
@@ -381,7 +476,7 @@ func (p *Planner) planReply(ctx context.Context, s *state, e event.Event, number
 
 	request := e.Body
 	if e.Kind == event.IssueLabeled {
-		request = fmt.Sprintf("@%s labelled issue #%d again. Continue the work on this pull request, taking the issue's latest discussion into account.", e.Sender.Login, e.Number)
+		request = p.labelledAgain(e)
 	}
 	var requestComments []github.ReviewComment
 	if e.Kind == event.PRReview {
@@ -396,22 +491,16 @@ func (p *Planner) planReply(ctx context.Context, s *state, e event.Event, number
 	if len(requestComments) > 0 {
 		inline = "" // a review with diff comments: read request.md
 	}
-
+	chatID := fmt.Sprintf("pr-%d", number)
 	r := run.Run{
-		ID: fmt.Sprintf("reply-%d-%d", number, e.CommentID), Kind: run.KindReply, Task: m.Task, Issue: m.Issue, PR: number,
-		Ref: pr.Head.Ref, HeadSHA: pr.Head.SHA, Base: s.base, Branch: pr.Head.Ref, Settings: settings, Target: m.Target,
-		Sender: e.Sender.Login, Thread: number, RunURL: p.RunURL, Request: inline,
-	}
-	if e.Kind == event.IssueComment || e.Kind == event.IssueLabeled {
-		r.ID = fmt.Sprintf("reply-%d-i%d-%d", number, e.Number, e.CommentID)
+		ID: p.runID(chatID), Repo: p.Repo, Kind: run.KindReply, Chat: chatID, Task: m.Task, Issue: m.Issue, PR: number,
+		Base: s.base, Ref: pr.Head.Ref, Branch: pr.Head.Ref, Settings: settings, Target: m.Target,
+		Senders: []string{e.Sender.Login}, Thread: number, Request: inline, Files: files,
 	}
 	if err := p.acknowledge(ctx, &r, e); err != nil {
 		return err
 	}
-	if err := p.write(r, "", files); err != nil {
-		return err
-	}
-	p.note(result, "#%d: reply run with %s, for @%s.", number, describe(settings), e.Sender.Login)
+	p.note(result, "#%d: its chat is gone; starts chat %s with %s, for @%s.", number, chatID, describe(settings), e.Sender.Login)
 	result.Runs = append(result.Runs, r)
 	return nil
 }
@@ -470,25 +559,22 @@ func (p *Planner) withinLimits(ctx context.Context, s *state, thread int, result
 	return false, err
 }
 
-// credentialsReady runs the preflight for an issue or reply run, explaining a
-// problem on the thread.
+// credentialsReady runs the preflight for a run someone asked for,
+// explaining a problem on the thread.
 func (p *Planner) credentialsReady(ctx context.Context, agent string, thread int, result *Result) bool {
 	check := p.Checker.Check(ctx, agent)
 	if check.OK {
 		return true
 	}
 	p.note(result, "Cannot start: %s.", check.Message)
-	text := fmt.Sprintf("The gardener cannot start: %s. A repository admin can fix this in Settings → Secrets and variables → Actions.", check.Message)
-	if p.RunURL != "" {
-		text += fmt.Sprintf(" ([run](%s))", p.RunURL)
-	}
+	text := fmt.Sprintf("The gardener cannot start: %s. Whoever runs the gardener can fix this on its machine (`codeflower-gardener doctor` says how).", check.Message)
 	if _, err := p.API.CreateComment(ctx, thread, text+marker.Encode(marker.Marker{Kind: "notice"})); err != nil {
 		p.note(result, "Could not comment: %v", err)
 	}
 	return false
 }
 
-// acknowledge reacts to the request and writes the comment publish will
+// acknowledge reacts to the request and writes the comment the worker will
 // replace with the result; the comment also counts the run for the limits.
 func (p *Planner) acknowledge(ctx context.Context, r *run.Run, e event.Event) error {
 	var err error
@@ -499,13 +585,13 @@ func (p *Planner) acknowledge(ctx context.Context, r *run.Run, e event.Event) er
 		err = p.API.ReactIssue(ctx, e.Number, "eyes")
 	}
 	if err != nil && p.Log != nil {
-		fmt.Fprintf(p.Log, "reaction failed: %v\n", err)
+		fmt.Fprintf(p.Log, "%s: reaction failed: %v\n", p.Repo, err)
 	}
 	text := fmt.Sprintf("🌱 Working on it for @%s with %s.", e.Sender.Login, describe(r.Settings))
-	if r.RunURL != "" {
-		text += fmt.Sprintf(" [Follow the run](%s).", r.RunURL)
+	if r.Kind == run.KindFollowUp {
+		text = fmt.Sprintf("🌱 Continuing the chat for @%s with %s.", e.Sender.Login, describe(r.Settings))
 	}
-	comment, err := p.API.CreateComment(ctx, r.Thread, text+"\n\n"+marker.Encode(marker.Marker{Kind: "ack", Run: r.ID}))
+	comment, err := p.API.CreateComment(ctx, r.Thread, text+"\n\n"+marker.Encode(marker.Marker{Kind: "ack", Run: r.ID, Chat: r.Chat}))
 	if err != nil {
 		return fmt.Errorf("acknowledging on #%d: %w", r.Thread, err)
 	}
@@ -513,9 +599,9 @@ func (p *Planner) acknowledge(ctx context.Context, r *run.Run, e event.Event) er
 	return nil
 }
 
-// doctor checks the setup: the config (already parsed), the credentials of
-// every agent the config uses, and the App's access (every call so far used
-// its token).
+// doctor checks a repository's setup: the config (already parsed), the
+// credentials of every agent it uses, the prompts, and the App's access
+// (every call so far used its token).
 func (p *Planner) doctor(ctx context.Context, s *state, result *Result) {
 	p.note(result, "Config %s on %s: valid.", config.Path, s.base)
 	agents := map[string]bool{config.Resolve(s.config.Defaults).Agent: true}
@@ -542,25 +628,14 @@ func (p *Planner) doctor(ctx context.Context, s *state, result *Result) {
 		}
 		schedule, _ := config.ParseSchedule(s.config.Tasks[name].Schedule)
 		if schedule.Alias != "" {
-			p.note(result, "Task %s: %s, at the slot `%s` (UTC).", name, schedule.Alias, slotText(schedule.Slot(p.Repo, name)))
+			p.note(result, "Task %s: %s, at the slot `%s` (UTC).", name, schedule.Alias, schedule.Slot(p.Repo, name).Expression)
 		}
 	}
 	p.note(result, "Issue runs: %s. Replies: %s. Trigger: %s.", onOff(s.config.IssuesEnabled()), onOff(s.config.RepliesEnabled()), s.config.TriggerPhrase())
 }
 
-func (p *Planner) write(r run.Run, promptText string, files map[string]string) error {
-	if err := run.Write(p.Out, r); err != nil {
-		return err
-	}
-	if err := prompt.WriteFiles(run.Directory(p.Out, r.ID), map[string]string{"prompt.md": promptText}); err != nil {
-		return err
-	}
-	if files == nil {
-		files = map[string]string{}
-	}
-	files["README.md"] = "Context for the gardener's run " + r.ID + ".\n"
-	return prompt.WriteFiles(run.ContextDirectory(p.Out, r.ID), files)
-}
+// Describe is how runs name their settings: claude (opus, high).
+func Describe(s config.Settings) string { return describe(s) }
 
 func describe(s config.Settings) string {
 	parts := []string{s.Agent}
@@ -591,5 +666,3 @@ func onOff(on bool) string {
 	}
 	return "off"
 }
-
-func slotText(s *config.Schedule) string { return s.Expression }

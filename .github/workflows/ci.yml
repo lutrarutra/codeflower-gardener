@@ -43,6 +43,6 @@ jobs:
           go vet ./...
           go test ./...
 
-      - name: Check the examples and the release's versions
+      - name: Check the examples
         if: runner.os == 'Linux'
-        run: make examples versions
+        run: make examples

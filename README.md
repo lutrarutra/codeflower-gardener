@@ -1,7 +1,13 @@
-# codeflower-gardener
+<p align="center">
+  <img src="assets/icon.svg" width="112" height="112" alt="codeflower-gardener icon">
+</p>
 
-Coding agents that tend a GitHub repository from GitHub Actions, in the
-[code flower](https://docs.codeflower.app) sandbox:
+<h1 align="center">codeflower-gardener</h1>
+
+<p align="center">Coding agents that tend your GitHub repositories, from your own machine.</p>
+
+You run `codeflower-gardener serve` once on a machine with Docker or Podman. It takes your GitHub
+App's webhooks and runs coding agents in the [code flower](https://docs.codeflower.app) sandbox:
 
 - **Scheduled tasks**: a schedule and a Markdown prompt in your repository, for example a
   weekly dependency upgrade or a monthly security review. The result is a pull request, or an
@@ -9,59 +15,137 @@ Coding agents that tend a GitHub repository from GitHub Actions, in the
 - **Issues**: label an issue `gardener` (or mention `@codeflower-gardener` on it) and the agent
   fixes the bug or builds the feature, then opens a pull request that closes the issue. When
   something is unclear, it asks on the issue instead.
-- **Follow-ups**: mention `@codeflower-gardener` on its pull request, or request changes, and it
-  works on the same branch until you merge or close it.
+- **Follow-ups**: mention `@codeflower-gardener` on the issue or its pull request, or request
+  changes, and the agent goes on **in the same chat**: it remembers what it did and why.
 
-The agent is Claude Code, Codex or DeepSeek's dsh, with your own credential. Everything runs in
-your repository's Actions; nothing is hosted elsewhere.
+Every issue and every scheduled run is a chat in the repository's code flower project
+(`gardener-OWNER-NAME`). You can open it in VS Code or `codeflower client` to read along or take
+over. The agent is Claude Code, Codex or DeepSeek's dsh, with your API key or your subscription.
 
 ## Set up
 
-You need the [GitHub CLI](https://cli.github.com) (`gh`), signed in as an admin of the repository,
-and a credential for the agent:
+You need:
 
-| agent | repository secret | where it comes from |
-| --- | --- | --- |
-| `claude` | `ANTHROPIC_API_KEY` | [console.anthropic.com](https://console.anthropic.com) |
-| `claude` | `CLAUDE_CODE_OAUTH_TOKEN` | `claude setup-token`, for a Claude subscription |
-| `codex` | `OPENAI_API_KEY` | [platform.openai.com](https://platform.openai.com) |
-| `dsh` | `DEEPSEEK_API_KEY` | [platform.deepseek.com](https://platform.deepseek.com) |
+- a Linux machine (WSL works) or a Mac with Docker or Podman, which stays on;
+- [`codeflower`](https://docs.codeflower.app), the code flower app, on the `PATH`;
+- the [GitHub CLI](https://cli.github.com) (`gh`), signed in as an admin of the repository;
+- an address GitHub can reach the machine at: see [Making it reachable](#making-it-reachable).
+  No inbound port has to be opened.
 
-Download `codeflower-gardener` from the [releases](https://github.com/lutrarutra/codeflower-gardener/releases)
-and run it in your repository's checkout:
+Download `codeflower-gardener` from the
+[releases](https://github.com/lutrarutra/codeflower-gardener/releases) and run it in your
+repository's checkout:
 
 ```sh
-codeflower-gardener init
+codeflower-gardener init --public-url https://gardener.example.org
 ```
 
 It does the following:
 
-1. It creates the gardener's GitHub App: the browser opens on GitHub's "new App" page, filled in,
-   and you confirm. The App can write contents, pull requests and issues, and nothing else. In
-   particular it cannot change workflows. Then you install the App on the repository. One App can
-   serve all your repositories: `init` in the next one offers to reuse it.
-2. It asks which agent to use and for its credential, and checks the credential with the provider.
-3. It saves `GARDENER_CLIENT_ID` (a variable), `GARDENER_APP_KEY` and the credential as the
-   repository's Actions secrets.
-4. It opens a pull request that adds `.github/codeflower-gardener.yml` and
-   `.github/workflows/gardener.yml`.
+1. It creates the gardener's GitHub App, with its webhook at the public address: the browser opens
+   on GitHub's "new App" page, filled in, and you confirm. The App can write contents, pull requests
+   and issues, and nothing else. In particular it cannot change workflows or merge. Then you
+   install the App on the repository. One App serves all your repositories: `init` in the next one
+   reuses it.
+2. It asks which agent to use and how it signs in:
+   - an API key, checked with the provider and kept in `secrets.env` on this machine:
 
-Merge the pull request, then check the setup: **Actions → gardener → Run workflow**, task `doctor`.
+     | agent | key | where it comes from |
+     | --- | --- | --- |
+     | `claude` | `ANTHROPIC_API_KEY` | [console.anthropic.com](https://console.anthropic.com) |
+     | `claude` | `CLAUDE_CODE_OAUTH_TOKEN` | `claude setup-token`, for a Claude subscription |
+     | `codex` | `OPENAI_API_KEY` | [platform.openai.com](https://platform.openai.com) |
+     | `dsh` | `DEEPSEEK_API_KEY` | [platform.deepseek.com](https://platform.deepseek.com) |
 
-<details>
-<summary>Setting it up by hand</summary>
+   - or a sign-in in the repository's project, which you do once with
+     `codeflower-gardener login OWNER/NAME`: it starts a sandbox and prints its link, you sign in to
+     the agent on that page (a subscription works), then stop it with Ctrl-C.
+3. It adds the repository to `~/.config/codeflower-gardener/serve.yml`, the gardener's settings on
+   this machine. The App's private key and webhook secret are next to it, readable only by you.
+4. It opens a pull request that adds `.github/codeflower-gardener.yml`.
 
-1. Create a GitHub App (Settings → Developer settings → GitHub Apps) with the repository
-   permissions Contents, Issues and Pull requests set to read and write, and no webhook. Generate
-   a private key, and install the App on the repository.
-2. In the repository's Settings → Secrets and variables → Actions, add the variable
-   `GARDENER_CLIENT_ID` (the App's client ID), the secret `GARDENER_APP_KEY` (the private key
-   file's contents), and the agent's credential from the table above.
-3. Run `codeflower-gardener init --files-only` and commit the two files to the default branch.
+Nothing is stored in the repository's settings, and nothing runs in its Actions.
 
-</details>
+Merge the pull request, start the gardener and check the setup:
 
-## Configure
+```sh
+codeflower-gardener serve       # keep it running: see "Running it as a service"
+codeflower-gardener doctor      # in another terminal
+```
+
+`doctor` checks the App, its webhook and its latest delivery, `codeflower` and the engine, the
+installation on each repository, each repository's config, and the agents' credentials.
+
+### Making it reachable
+
+`serve` listens on `127.0.0.1:8787`. GitHub needs an `https://` address that forwards to it; the
+webhook is `PUBLIC_URL/webhook`. With a tunnel, the machine connects out, so no port is opened
+and it works behind NAT:
+
+- **Tailscale Funnel**: `tailscale funnel --bg 8787` gives `https://MACHINE.TAILNET.ts.net`, which
+  stays the same.
+- **Cloudflare Tunnel** with your own domain: a named tunnel with a hostname that points at
+  `http://127.0.0.1:8787`. The address stays the same.
+- **A quick tunnel**, with no account: `cloudflared tunnel --url http://127.0.0.1:8787` prints a
+  `https://….trycloudflare.com` address that changes every time it starts. Pass it to
+  `codeflower-gardener serve --public-url URL`: the gardener points the App's webhook at it
+  when it starts.
+- **A server with a public address**: a reverse proxy on 443, for example Caddy's
+  `gardener.example.org { reverse_proxy 127.0.0.1:8787 }`.
+
+Every request is checked against the webhook's secret, and only the repositories in `serve.yml` are
+served. If the gardener or the tunnel was down, `serve` asks GitHub to send again what it missed
+when it starts. Scheduled tasks whose time passed meanwhile run once.
+
+### Running it as a service
+
+On Linux, as a systemd user service, in `~/.config/systemd/user/codeflower-gardener.service`:
+
+```ini
+[Unit]
+Description=codeflower-gardener
+After=network-online.target
+
+[Service]
+ExecStart=%h/.local/bin/codeflower-gardener serve
+# codeflower and docker (or podman) must be on this PATH, or set codeflower: in serve.yml
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Restart=on-failure
+# A stop interrupts the runs going on; the next start continues them.
+TimeoutStopSec=90
+
+[Install]
+WantedBy=default.target
+```
+
+```sh
+systemctl --user enable --now codeflower-gardener
+loginctl enable-linger "$USER"     # keep it running when you are logged out
+journalctl --user -u codeflower-gardener -f
+```
+
+`codeflower-gardener status` shows the runs going on and waiting. `codeflower-gardener run
+OWNER/NAME TASK` runs a task now, and `codeflower-gardener run OWNER/NAME doctor` checks one
+repository.
+
+### `serve.yml`
+
+```yaml
+listen: 127.0.0.1:8787
+public_url: https://gardener.example.org      # where the App's webhook points
+app: {id: 123, client_id: Iv1.abc, key: apps/123.pem, webhook_secret: apps/123.secret}
+engine: docker                                # or podman
+parallel: 2                                   # runs at once on this machine
+secrets: secrets.env                          # API keys; project sign-ins need none
+# state: ~/.local/share/codeflower-gardener   # the chats' folders
+# projects_dir: ~/codeflower/projects         # the code flower projects
+repos:
+  - OWNER/NAME
+```
+
+Relative paths are relative to `serve.yml`'s folder.
+
+## Configure a repository
 
 `.github/codeflower-gardener.yml` (`codeflower-gardener validate` checks it, and
 [`codeflower-gardener.schema.json`](codeflower-gardener.schema.json) gives editors completion):
@@ -73,7 +157,7 @@ defaults:                   # every section below can override any of these
   agent: claude             # claude, codex or dsh
   model: opus
   effort: high
-  max_rounds: 3             # how often the agent is sent back to unfinished work
+  max_rounds: 3             # turns per run at most: the first, plus being sent back to unfinished work
   timeout: 60m
   setup: npm ci             # a hint; the agent installs the toolchain itself
   network: [registry.example.org]   # hosts beyond the default package sources, or [open]
@@ -85,6 +169,7 @@ access:                     # who may start issue runs and follow-ups
 limits:
   runs_per_day: 20
   runs_per_thread: 10
+  concurrent: 1             # this repository's runs at once on the gardener's machine
 
 tasks:
   dependencies:
@@ -105,61 +190,72 @@ issues:
 
 replies:
   enabled: true
-  effort: medium            # agent and model always come from the pull request
+  effort: medium            # agent and model always come from the chat
   max_rounds: 2
 ```
+
+The gardener reads this file and the prompts from the default branch, never from a pull request.
 
 [`examples/`](examples) has two complete setups: a dependency upgrade in the style of
 [codepi](https://github.com/lutrarutra/codepi)'s, and a security review with issue runs.
 
 ### Scheduled tasks
 
-The workflow runs every hour. A task runs in the hour its schedule names. `daily`, `weekly` and
-`monthly` each get a fixed slot of their own, so that not every repository runs at once; `validate
---repo OWNER/NAME` and the `doctor` task show it. Run a task now with **Run workflow** and its name.
+A task runs at the minute its schedule names. `daily`, `weekly` and `monthly` each get a fixed
+slot of their own, so that not every repository runs at once; `validate --repo OWNER/NAME` and
+`doctor` show it. Each run is a new chat.
 
-A task may have a `check`: a command that runs in the repository before the agent, without any
-secrets. If it prints nothing, the run is skipped and costs no tokens. Otherwise its last line is the
-run's target, `{{target}}` in the prompt and the title. When a pull request already proposes that
-target, or people closed one for it without merging, the run is skipped. Without a check, a task
-waits while its pull request is open: merge it, close it, or comment on it.
+A task may have a `check`: a command that runs before the agent, in the sandbox image, on a
+read-only copy of the repository and without any secrets. If it prints nothing, the run is skipped
+and costs no tokens. Otherwise its last line is the run's target, `{{target}}` in the prompt and the
+title. When a pull request already proposes that target, or people closed one for it without
+merging, the run is skipped. Without a check, a task waits while its pull request is open: merge
+it, close it, or comment on it.
 
 Label a task's pull request `gardener:needs-decision` to keep scheduled runs from replacing it.
 
 ### Issues and follow-ups
 
-Only people the `access` rules allow can start runs; what counts is the person who adds the label or
-writes the mention, not the issue's author. Collaborators without the required role are told why
+Only people the `access` rules allow can start runs. What counts is the person who adds the label
+or writes the mention, not the issue's author. Collaborators without the required role are told why
 nothing happens. Bots and people without access are ignored. On a public repository anyone can open
 an issue, so the label or mention is the approval.
 
-The gardener reacts with 👀, answers "Working on it" with a link to the run, and edits that comment
-to the result when it is done. Nothing is remembered between runs. Instead, each run gets the
-issue, the discussion (including the gardener's earlier summaries), the original task and the
-branch's commits, as files the agent reads.
+The gardener reacts with 👀, answers "Working on it", and edits that comment to the result when it
+is done. A mention on the issue or its pull request continues the chat. The agent gets the comments
+and reviews written since its last run, and the commits people pushed to its branch. Mentions that
+come while it works are answered together by one run once it finishes. If the chat is gone from the
+machine, the gardener starts a new one that reads the pull request's discussion.
 
-A follow-up uses the agent and model that opened the pull request. If someone pushes to the branch
-while the agent works, the gardener does not push over them; mention it again.
+If someone pushes to the branch while the agent works, the gardener does not push over them:
+mention it again. If you have the chat open in VS Code or `codeflower client`, the gardener says so
+and waits: close it there and mention it again.
 
 ## How it works
 
-`.github/workflows/gardener.yml` in your repository calls this repository's
-[reusable workflow](.github/workflows/gardener.yml). It runs three jobs:
+For each run, `serve` brings the chat's clone to the right commit and runs `codeflower task` in
+the repository's project. A follow-up runs `codeflower task --continue`, which resumes the same
+agent session. When the run ends, the gardener commits the changes and pushes them with the App's
+token, so your CI runs on them. Then it writes the pull request, issue or answer.
 
-1. **plan** (no AI): reads the event and the config from the default branch, checks who asked, the
-   limits and the agent's credential, and writes a folder per run.
-2. **agent** (per run): checks out the code, runs the task's check, and runs the agent with
-   `codeflower task` in the code flower sandbox. The job has a read-only token and gives no GitHub
-   token to the sandbox. The sandbox's network is limited to the agent's provider and package
-   sources: conda-forge, PyPI, npm, GitHub, Go, crates.io, Maven and RubyGems, plus your
-   `network` hosts. The agent installs the toolchain the repository asks for (from `.tool-versions`,
-   `go.mod`, `package.json`, `rust-toolchain.toml`, CI workflows) and runs the tests.
-3. **publish** (no AI, no code from your repository): applies the agent's changes and pushes them
-   with the App's token, so your CI runs on them. It refuses changes to `.github/workflows/`, then
-   writes the pull request, issue or answer.
+The gardener holds the only credentials:
 
-The workflow, the config and the prompts always come from the default branch, never from a pull
-request. People review and merge: the gardener never merges.
+- The sandbox never gets a GitHub token. Its network is limited to the agent's provider and
+  package sources: conda-forge, PyPI, npm, GitHub, Go, crates.io, Maven and RubyGems, plus your
+  `network` hosts. The agent installs the toolchain the repository asks for (from
+  `.tool-versions`, `go.mod`, `package.json`, `rust-toolchain.toml`, CI workflows) and runs the
+  tests.
+- The agent can change anything in its clone, `.git` included. So the gardener never runs git with
+  that `.git` (its hooks or `core.fsmonitor` would run on your machine). It collects the changes
+  with a git directory of its own, which is never mounted into the sandbox.
+- It refuses changes to `.github/workflows/`, and pushes only branches that start with
+  `gardener/`. Installation tokens are scoped to one repository and reach git only through the
+  environment of the push.
+
+People review and merge: the gardener never merges.
+
+On the machine, each chat has a folder under `~/.local/share/codeflower-gardener/repos/OWNER/NAME/chats/`.
+It holds the clone, the context files the agent reads, its output and a `log` of each run.
 
 ## Develop
 
@@ -169,5 +265,5 @@ make examples   # the example configs stay valid
 make build      # build/codeflower-gardener
 ```
 
-Release with `make release VERSION=vX.Y.Z`, then push `main` and the tag. The release workflow
-builds the binaries and moves the major version tag (`v0`) that repositories call.
+Release with `make release VERSION=vX.Y.Z`, then push the tag. The release workflow builds the
+binaries.

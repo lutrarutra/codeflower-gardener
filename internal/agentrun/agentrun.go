@@ -1,6 +1,8 @@
-// Package agentrun is the agent job: it runs a task's check, then the agent in
-// the code flower sandbox (`codeflower task`), and collects what it changed.
-// It never holds a GitHub token that can write; the publish job pushes.
+// Package agentrun runs the agent of a chat in the code flower sandbox:
+// `codeflower task` for a chat's first run, `codeflower task --continue` for
+// the next ones, which resume the same session. It also runs a task's check
+// command, in a container, before any agent starts. It holds no GitHub
+// credentials; the worker pushes.
 package agentrun
 
 import (
@@ -18,20 +20,20 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lutrarutra/codeflower-gardener/internal/chats"
 	"github.com/lutrarutra/codeflower-gardener/internal/config"
 	"github.com/lutrarutra/codeflower-gardener/internal/preflight"
-	"github.com/lutrarutra/codeflower-gardener/internal/prompt"
 	"github.com/lutrarutra/codeflower-gardener/internal/run"
 )
 
-// CheckResult is the outcome of a task's check (check.json).
+// CheckResult is the outcome of a task's check.
 type CheckResult struct {
 	Skip   bool   `json:"skip"`
 	Target string `json:"target,omitempty"`
 	Reason string `json:"reason,omitempty"`
 }
 
-// Status is the agent job's outcome (status.json), which publish reads.
+// Status is a run's outcome (status.json), which publish reads.
 type Status struct {
 	// Skipped is set when the check found nothing to do.
 	Skipped bool   `json:"skipped,omitempty"`
@@ -39,6 +41,8 @@ type Status struct {
 	// Exit is `codeflower task`'s exit status: 0 done, 2 not done, 3 not
 	// signed in, 130 interrupted or timed out, 1 other errors.
 	Exit int `json:"exit"`
+	// Message is the task's own message when it failed.
+	Message string `json:"message,omitempty"`
 	// Base is the commit the agent started from.
 	Base   string `json:"base,omitempty"`
 	Target string `json:"target,omitempty"`
@@ -46,6 +50,9 @@ type Status struct {
 	Changed bool `json:"changed"`
 	// Files are the changed paths.
 	Files []string `json:"files,omitempty"`
+	// Refused says why the changes cannot be published (a git repository
+	// made inside the clone).
+	Refused string `json:"refused,omitempty"`
 }
 
 // AgentResult is what the agent wrote to result.json.
@@ -54,9 +61,8 @@ type AgentResult struct {
 	Changes *bool  `json:"changes"`
 }
 
-// Files in the result folder.
+// Files in a run's result folder.
 const (
-	CheckFile   = "check.json"
 	StatusFile  = "status.json"
 	PatchFile   = "changes.patch"
 	SummaryFile = "summary.md"
@@ -64,180 +70,309 @@ const (
 	TaskFile    = "task-result.json"
 )
 
-// Check runs a task's check command in the repository. Empty output skips the
+// TaskResult is what the gardener reads of codeflower's result.json.
+type TaskResult struct {
+	Status     string `json:"status"`
+	Message    string `json:"message,omitempty"`
+	SessionKey string `json:"sessionKey,omitempty"`
+}
+
+// LeaseMessage is part of codeflower's message when the chat's session is
+// open in a window.
+const LeaseMessage = "open on another worker"
+
+// Runner runs agents and checks.
+type Runner struct {
+	// Codeflower is the codeflower command, Engine docker or podman.
+	Codeflower string
+	Engine     string
+	// Secrets are the agents' API keys by variable (secrets.env, then the
+	// environment); an agent without one uses the project's sign-in.
+	Secrets func(name string) string
+	// CheckImage is the image checks run in; found on the machine when
+	// empty.
+	CheckImage string
+	// RunCheck replaces running a check in a container (tests).
+	RunCheck func(ctx context.Context, directory, command string, out io.Writer) (string, error)
+}
+
+func (x *Runner) engine() string {
+	if x.Engine == "" {
+		return "docker"
+	}
+	return x.Engine
+}
+
+// checkTimeout bounds a check command.
+const checkTimeout = 20 * time.Minute
+
+// Check runs a task's check command on the clone. Empty output skips the
 // run; otherwise the last line is the target, which is skipped when an open
 // pull request already proposes it or people declined it.
-func Check(ctx context.Context, planDir, id, repo, resultDir string, log io.Writer) (CheckResult, error) {
-	r, err := run.Read(planDir, id)
-	if err != nil {
-		return CheckResult{}, err
-	}
+func (x *Runner) Check(ctx context.Context, r run.Run, folders chats.Folders, log io.Writer) (CheckResult, error) {
 	result := CheckResult{}
-	if r.Check != "" {
-		ctx, cancel := context.WithTimeout(ctx, 20*time.Minute)
-		defer cancel()
-		command := exec.CommandContext(ctx, "bash", "-eo", "pipefail", "-c", r.Check)
-		command.Dir = repo
-		var stdout bytes.Buffer
-		command.Stdout = io.MultiWriter(&stdout, log)
-		command.Stderr = log
-		if err := command.Run(); err != nil {
-			return result, fmt.Errorf("check `%s` failed: %w", r.Check, err)
-		}
-		lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
-		result.Target = strings.TrimSpace(lines[len(lines)-1])
-		switch {
-		case result.Target == "":
-			result.Skip, result.Reason = true, "the check found nothing to do"
-		case result.Target == r.Target:
-			result.Skip, result.Reason = true, fmt.Sprintf("the open pull request already proposes %s", result.Target)
-		case slices.Contains(r.Declined, result.Target):
-			result.Skip, result.Reason = true, fmt.Sprintf("%s was declined before (a closed pull request)", result.Target)
-		}
+	if r.Check == "" {
+		return result, nil
 	}
-	if err := writeJSON(filepath.Join(resultDir, CheckFile), result); err != nil {
-		return result, err
+	ctx, cancel := context.WithTimeout(ctx, checkTimeout)
+	defer cancel()
+	runCheck := x.RunCheck
+	if runCheck == nil {
+		runCheck = x.checkInContainer
 	}
-	if result.Skip {
-		return result, writeJSON(filepath.Join(resultDir, StatusFile), Status{Skipped: true, Reason: result.Reason, Target: result.Target})
+	output, err := runCheck(ctx, folders.Code(), r.Check, log)
+	if err != nil {
+		return result, fmt.Errorf("check `%s` failed: %w", r.Check, err)
+	}
+	lines := strings.Split(strings.TrimSpace(output), "\n")
+	result.Target = strings.TrimSpace(lines[len(lines)-1])
+	switch {
+	case result.Target == "":
+		result.Skip, result.Reason = true, "the check found nothing to do"
+	case result.Target == r.Target:
+		result.Skip, result.Reason = true, fmt.Sprintf("the open pull request already proposes %s", result.Target)
+	case slices.Contains(r.Declined, result.Target):
+		result.Skip, result.Reason = true, fmt.Sprintf("%s was declined before (a closed pull request)", result.Target)
 	}
 	return result, nil
 }
 
-// Options configure an agent run.
-type Options struct {
-	PlanDir, ID string
-	// Repo is the checkout the agent works in.
-	Repo string
-	// Work is a scratch folder (codeflower's config and project, the prompt).
-	Work string
-	// ResultDir receives the result files.
-	ResultDir string
-	// Codeflower is the codeflower command.
-	Codeflower string
-	// Engine is the container engine (docker).
-	Engine  string
-	Checker *preflight.Checker
-	Stdout  io.Writer
-	Stderr  io.Writer
+// ImageRepository is the code flower sandbox's image.
+const ImageRepository = "ghcr.io/lutrarutra/codeflower-sandbox"
+
+// checkInContainer runs a check in the sandbox image, as this user, with the
+// clone read-only and no credentials: the repository's command never runs
+// on this machine itself.
+func (x *Runner) checkInContainer(ctx context.Context, directory, command string, log io.Writer) (string, error) {
+	image := x.CheckImage
+	if image == "" {
+		found, err := x.newestImage(ctx)
+		if err != nil {
+			return "", err
+		}
+		image = found
+	}
+	name := filepath.Base(directory)
+	args := []string{"run", "--rm", "--init",
+		"--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
+		"--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+		"--env", "HOME=/tmp",
+		"--volume", directory + ":/data/code/" + name + ":ro",
+		"--workdir", "/data/code/" + name,
+		"--entrypoint", "bash",
+		image, "-eo", "pipefail", "-c", command,
+	}
+	execCommand := exec.CommandContext(ctx, x.engine(), args...)
+	var stdout bytes.Buffer
+	execCommand.Stdout = io.MultiWriter(&stdout, log)
+	execCommand.Stderr = log
+	if err := execCommand.Run(); err != nil {
+		return "", err
+	}
+	return stdout.String(), nil
 }
 
-// Agent runs the agent and collects its result. An error means the gardener
-// itself failed; the agent's own outcome is in status.json.
-func Agent(ctx context.Context, o Options) (Status, error) {
-	r, err := run.Read(o.PlanDir, o.ID)
+// newestImage is the newest code flower sandbox image on the machine.
+func (x *Runner) newestImage(ctx context.Context) (string, error) {
+	out, err := exec.CommandContext(ctx, x.engine(), "images", "--format", "{{.Repository}}:{{.Tag}}", ImageRepository).Output()
 	if err != nil {
-		return Status{}, err
+		return "", fmt.Errorf("listing %s's images: %w", x.engine(), err)
 	}
-	var check CheckResult
-	_ = readJSON(filepath.Join(o.ResultDir, CheckFile), &check)
-	status := Status{Target: check.Target}
-	if check.Skip {
-		status.Skipped, status.Reason = true, check.Reason
-		return status, writeJSON(filepath.Join(o.ResultDir, StatusFile), status)
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" && !strings.HasSuffix(line, ":<none>") {
+			return line, nil
+		}
 	}
-	if status.Base, err = git(ctx, o.Repo, "rev-parse", "HEAD"); err != nil {
-		return status, err
-	}
+	return "", fmt.Errorf("no code flower sandbox image on this machine: run `codeflower pull --engine %s`, or set check_image in serve.yml", x.engine())
+}
 
-	contextDir := run.ContextDirectory(o.PlanDir, r.ID)
-	sourceText, _ := os.ReadFile(filepath.Join(run.Directory(o.PlanDir, r.ID), "prompt.md"))
-	data := prompt.Data{
-		Repo:     "/data/code/" + filepath.Base(o.Repo),
-		Output:   "/data/output/" + prompt.OutputFolder,
-		Context:  "/data/input/" + prompt.ContextFolder,
-		Checkout: r.Ref, Base: r.Base, Setup: r.Settings.Setup,
-	}
-	switch r.Kind {
-	case run.KindTask:
-		data.Task, data.TaskPrompt, data.Target = r.Task, string(sourceText), check.Target
-	case run.KindIssue:
-		data.Issue, data.IssueTitle, data.Extra = r.Issue, r.Title, string(sourceText)
-	case run.KindReply:
-		data.PR, data.Sender, data.Request = r.PR, r.Sender, r.Request
-		data.HasTask = exists(filepath.Join(contextDir, "task.md"))
-		data.HasIssue = exists(filepath.Join(contextDir, "issue.md"))
-	}
-	text, err := prompt.Compose(r.Kind, data)
-	if err != nil {
-		return status, err
-	}
+// Attempt is one run of a chat's agent.
+type Attempt struct {
+	Run     run.Run
+	Folders chats.Folders
+	// Project is the code flower project folder (--state).
+	Project string
+	// TaskFolder is the chat's task folder: set, the attempt continues it.
+	TaskFolder string
+	// Prompt is the task (first runs) or the follow-up; empty continues an
+	// interrupted attempt without one.
+	Prompt string
+}
 
-	// codeflower's mounts are named after their folders: /data/output/gardener
-	// and /data/input/context.
-	output := filepath.Join(o.Work, prompt.OutputFolder)
-	input := filepath.Join(o.Work, "input", prompt.ContextFolder)
-	configDir := filepath.Join(o.Work, "config")
-	for _, directory := range []string{output, configDir, filepath.Dir(input)} {
+// Outcome is what an attempt did.
+type Outcome struct {
+	Exit       int
+	TaskFolder string
+	Result     TaskResult
+}
+
+// Agent runs one attempt of a chat's agent and writes its result folder:
+// summary.md, result.json and task-result.json. An error means the gardener
+// itself failed; the agent's outcome is in the Outcome.
+func (x *Runner) Agent(ctx context.Context, a Attempt, resultDir string, log io.Writer) (Outcome, error) {
+	outcome := Outcome{TaskFolder: a.TaskFolder}
+	work := a.Folders.Work()
+	configDir := filepath.Join(work, "codeflower")
+	for _, directory := range []string{a.Folders.Output(), a.Folders.Context(), configDir, resultDir} {
 		if err := os.MkdirAll(directory, 0o700); err != nil {
-			return status, err
+			return outcome, err
 		}
 	}
-	if err := copyDir(contextDir, input); err != nil {
-		return status, err
+	// What the agent writes this time, not what it wrote before.
+	for _, name := range []string{SummaryFile, ResultFile} {
+		if err := os.Remove(filepath.Join(a.Folders.Output(), name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return outcome, err
+		}
 	}
-	promptFile := filepath.Join(o.Work, "prompt.md")
-	if err := os.WriteFile(promptFile, []byte(text), 0o600); err != nil {
-		return status, err
+	settings := a.Run.Settings
+	appConfig := "# Written by codeflower-gardener for its runs.\n"
+	env := []string{"CODEFLOWER_CONFIG=" + configDir}
+	if credential, value, found := (&preflight.Checker{Getenv: x.secret}).Choose(settings.Agent); found {
+		appConfig += fmt.Sprintf("agents:\n  %s:\n    api_key_env: %s\n", settings.Agent, credential.Variable)
+		env = append(env, credential.Variable+"="+value)
 	}
-	credential, _, found := o.Checker.Choose(r.Settings.Agent)
-	if !found {
-		return status, fmt.Errorf("no credential for %s (the plan job checked it; was the secret passed to this step?)", r.Settings.Agent)
-	}
-	appConfig := fmt.Sprintf("# Written by codeflower-gardener for one run.\nagents:\n  %s:\n    api_key_env: %s\n", r.Settings.Agent, credential.Variable)
 	if err := os.WriteFile(filepath.Join(configDir, "config.yaml"), []byte(appConfig), 0o600); err != nil {
-		return status, err
-	}
-	args := TaskArgs(r.Settings, o, input, output, promptFile)
-	if !r.Settings.OpenNetwork() {
-		allowlist := filepath.Join(o.Work, "allowed-hosts.txt")
-		if err := os.WriteFile(allowlist, []byte(Allowlist(r.Settings.Network)), 0o600); err != nil {
-			return status, err
-		}
-		args = append(args, "--isolate-network", "--allowlist", allowlist)
+		return outcome, err
 	}
 
-	fmt.Fprintf(o.Stderr, "codeflower %s\n", strings.Join(args, " "))
-	command := exec.CommandContext(ctx, o.Codeflower, args...)
-	command.Dir = o.Work
+	var args []string
+	if a.TaskFolder != "" {
+		args = ContinueArgs(settings, x.engine(), a.TaskFolder)
+	} else {
+		args = StartArgs(settings, x.engine(), a.Project, a.Folders)
+		if !settings.OpenNetwork() {
+			allowlist := filepath.Join(work, "allowed-hosts.txt")
+			if err := os.WriteFile(allowlist, []byte(Allowlist(settings.Network)), 0o600); err != nil {
+				return outcome, err
+			}
+			args = append(args, "--isolate-network", "--allowlist", allowlist)
+		}
+	}
+	if a.Prompt != "" || a.TaskFolder == "" {
+		promptFile := filepath.Join(work, "prompt.md")
+		if err := os.WriteFile(promptFile, []byte(a.Prompt), 0o600); err != nil {
+			return outcome, err
+		}
+		args = append(args, "--prompt", promptFile)
+	}
+
+	fmt.Fprintf(log, "$ codeflower %s\n", strings.Join(args, " "))
+	started := time.Now()
+	command := exec.CommandContext(ctx, x.Codeflower, args...)
+	command.Dir = work
 	command.Stdin = nil
-	command.Stdout, command.Stderr = o.Stdout, o.Stderr
-	command.Env = append(os.Environ(), "CODEFLOWER_CONFIG="+configDir)
-	err = command.Run()
+	command.Stdout, command.Stderr = log, log
+	command.Env = append(environment(), env...)
+	// Stopping the gardener interrupts codeflower as Ctrl-C would, so it
+	// stops the sandbox and records the attempt as interrupted.
+	command.Cancel = func() error { return command.Process.Signal(os.Interrupt) }
+	command.WaitDelay = time.Minute
+	err := command.Run()
 	var exit *exec.ExitError
 	switch {
 	case err == nil:
 	case errors.As(err, &exit):
-		status.Exit = exit.ExitCode()
+		outcome.Exit = exit.ExitCode()
+		if outcome.Exit < 0 { // killed by a signal: interrupted
+			outcome.Exit = 130
+		}
 	default:
-		return status, fmt.Errorf("running codeflower: %w", err)
+		return outcome, fmt.Errorf("running codeflower: %w", err)
 	}
 
-	if err := collect(ctx, o, output, &status); err != nil {
-		return status, err
+	if outcome.TaskFolder == "" {
+		outcome.TaskFolder = findTaskFolder(a.Project, a.Folders.Output(), started)
 	}
-	return status, writeJSON(filepath.Join(o.ResultDir, StatusFile), status)
+	for _, name := range []string{SummaryFile, ResultFile} {
+		data, err := readRegular(filepath.Join(a.Folders.Output(), name))
+		if err == nil {
+			if err := os.WriteFile(filepath.Join(resultDir, name), data, 0o600); err != nil {
+				return outcome, err
+			}
+		}
+	}
+	if outcome.TaskFolder != "" {
+		if path := latestResult(outcome.TaskFolder); path != "" {
+			if data, err := os.ReadFile(path); err == nil {
+				_ = os.WriteFile(filepath.Join(resultDir, TaskFile), data, 0o600)
+				_ = json.Unmarshal(data, &outcome.Result)
+			}
+		}
+	}
+	return outcome, nil
 }
 
-// TaskArgs are `codeflower task`'s arguments for a run.
-func TaskArgs(s config.Settings, o Options, input, output, promptFile string) []string {
-	engine := o.Engine
-	if engine == "" {
-		engine = "docker"
+func (x *Runner) secret(name string) string {
+	if x.Secrets == nil {
+		return ""
 	}
+	return x.Secrets(name)
+}
+
+// environment is the gardener's environment without the agents'
+// credentials: each run gets only its own agent's.
+func environment() []string {
+	drop := map[string]bool{}
+	for _, name := range preflight.Variables() {
+		drop[name] = true
+	}
+	var kept []string
+	for _, entry := range os.Environ() {
+		name, _, _ := strings.Cut(entry, "=")
+		if !drop[name] && name != "CODEFLOWER_CONFIG" {
+			kept = append(kept, entry)
+		}
+	}
+	return kept
+}
+
+// readRegular reads a file the agent wrote, refusing links: the output
+// folder is the agent's, and a link there could point anywhere on this
+// machine.
+func readRegular(path string) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	if info.Size() > 1<<20 {
+		return nil, fmt.Errorf("%s is larger than 1 MB", path)
+	}
+	return os.ReadFile(path)
+}
+
+// StartArgs are `codeflower task`'s arguments for a chat's first run.
+func StartArgs(s config.Settings, engine, project string, folders chats.Folders) []string {
 	args := []string{"task",
 		"--engine", engine,
-		"--state", filepath.Join(o.Work, "project"),
+		"--state", project,
 		"--agent", s.Agent,
-		"--code", o.Repo,
-		"--input", input,
-		"--output", output,
+		"--code", folders.Code(),
+		"--input", folders.Context(),
+		"--output", folders.Output(),
 		"--skip-report",
 		"--jobs", "off",
 		"--output-mode", "raw",
-		"--max-rounds", strconv.Itoa(s.MaxRounds),
-		"--prompt", promptFile,
 	}
+	return append(args, runArgs(s)...)
+}
+
+// ContinueArgs are `codeflower task --continue`'s arguments: the task keeps
+// its project, agent, folders and network.
+func ContinueArgs(s config.Settings, engine, taskFolder string) []string {
+	args := []string{"task", "--continue", taskFolder,
+		"--engine", engine,
+		"--jobs", "off",
+		"--output-mode", "raw",
+	}
+	return append(args, runArgs(s)...)
+}
+
+func runArgs(s config.Settings) []string {
+	args := []string{"--max-rounds", strconv.Itoa(max(s.MaxRounds, 1))}
 	if s.Timeout > 0 {
 		args = append(args, "--timeout", time.Duration(s.Timeout).String())
 	}
@@ -256,6 +391,57 @@ func TaskArgs(s config.Settings, o Options, input, output, promptFile string) []
 		args = append(args, "--option", key+"="+s.Options[key])
 	}
 	return args
+}
+
+// findTaskFolder is the task a first run started: the project's task whose
+// output folder is the chat's, the newest if there are several.
+func findTaskFolder(project, output string, since time.Time) string {
+	paths, _ := filepath.Glob(filepath.Join(project, "tasks", "*", "task.json"))
+	var best string
+	var bestTime time.Time
+	for _, path := range paths {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		var task struct {
+			Mounts []struct {
+				Source string `json:"source"`
+			} `json:"mounts"`
+		}
+		if json.Unmarshal(data, &task) != nil {
+			continue
+		}
+		mine := slices.ContainsFunc(task.Mounts, func(m struct {
+			Source string `json:"source"`
+		}) bool {
+			return filepath.Clean(m.Source) == filepath.Clean(output)
+		})
+		if !mine {
+			continue
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			continue
+		}
+		if best == "" || info.ModTime().After(bestTime) {
+			best, bestTime = filepath.Dir(path), info.ModTime()
+		}
+	}
+	return best
+}
+
+// latestResult is the result.json of a task's latest attempt.
+func latestResult(taskFolder string) string {
+	paths, _ := filepath.Glob(filepath.Join(taskFolder, "attempts", "*", "result.json"))
+	best, bestAttempt := "", -1
+	for _, path := range paths {
+		attempt, err := strconv.Atoi(filepath.Base(filepath.Dir(path)))
+		if err == nil && attempt > bestAttempt {
+			best, bestAttempt = path, attempt
+		}
+	}
+	return best
 }
 
 // DefaultHosts are the package sources an isolated sandbox may reach besides
@@ -285,89 +471,16 @@ func Allowlist(extra []string) string {
 	return b.String()
 }
 
-// collect writes the patch of everything the agent changed since the base
-// commit (committed or not), its summary, and codeflower's task result.
-func collect(ctx context.Context, o Options, output string, status *Status) error {
-	if _, err := git(ctx, o.Repo, "add", "-A"); err != nil {
-		return err
-	}
-	patch, err := gitBytes(ctx, o.Repo, "diff", "--cached", "--binary", status.Base)
-	if err != nil {
-		return err
-	}
-	if err := os.WriteFile(filepath.Join(o.ResultDir, PatchFile), patch, 0o644); err != nil {
-		return err
-	}
-	status.Changed = len(bytes.TrimSpace(patch)) > 0
-	if names, err := git(ctx, o.Repo, "diff", "--cached", "--name-only", status.Base); err == nil && names != "" {
-		status.Files = strings.Split(names, "\n")
-	}
-	for _, name := range []string{SummaryFile, ResultFile} {
-		if data, err := os.ReadFile(filepath.Join(output, name)); err == nil {
-			if err := os.WriteFile(filepath.Join(o.ResultDir, name), data, 0o644); err != nil {
-				return err
-			}
-		}
-	}
-	results, _ := filepath.Glob(filepath.Join(o.Work, "project", "tasks", "*", "attempts", "*", "result.json"))
-	if len(results) > 0 {
-		slices.Sort(results)
-		if data, err := os.ReadFile(results[len(results)-1]); err == nil {
-			_ = os.WriteFile(filepath.Join(o.ResultDir, TaskFile), data, 0o644)
-		}
-	}
-	return nil
-}
-
-func git(ctx context.Context, directory string, args ...string) (string, error) {
-	out, err := gitBytes(ctx, directory, args...)
-	return strings.TrimSpace(string(out)), err
-}
-
-func gitBytes(ctx context.Context, directory string, args ...string) ([]byte, error) {
-	command := exec.CommandContext(ctx, "git", append([]string{"-c", "core.quotepath=off"}, args...)...)
-	command.Dir = directory
-	var stderr bytes.Buffer
-	command.Stderr = &stderr
-	out, err := command.Output()
-	if err != nil {
-		return nil, fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
-	}
-	return out, nil
-}
-
-func copyDir(from, to string) error {
-	return filepath.WalkDir(from, func(path string, entry os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		relative, _ := filepath.Rel(from, path)
-		target := filepath.Join(to, relative)
-		if entry.IsDir() {
-			return os.MkdirAll(target, 0o755)
-		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		return os.WriteFile(target, data, 0o644)
-	})
-}
-
-func exists(path string) bool {
-	_, err := os.Stat(path)
-	return err == nil
-}
-
-func writeJSON(path string, value any) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+// WriteJSON writes a JSON file.
+func WriteJSON(path string, value any) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
 	data, err := json.MarshalIndent(value, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, append(data, '\n'), 0o644)
+	return os.WriteFile(path, append(data, '\n'), 0o600)
 }
 
 func readJSON(path string, value any) error {

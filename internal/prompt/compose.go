@@ -40,13 +40,24 @@ type Data struct {
 	PR                int
 	Sender, Request   string
 	HasTask, HasIssue bool
+
+	// Follow-ups: what was said since the chat's last run (Entries, or the
+	// file EntriesFile in the context folder when it is long), and the
+	// commits people pushed meanwhile (Moved).
+	Entries, EntriesFile string
+	Moved                string
 }
 
 // maxInlineRequest is the longest request quoted in the prompt; longer ones
 // are only named (request.md).
 const maxInlineRequest = 3000
 
-// Compose renders the prompt for a kind of run: task, issue or reply.
+// MaxInline is the longest discussion quoted in a prompt; longer ones are
+// written to a file the prompt names.
+const MaxInline = maxInlineRequest
+
+// Compose renders the prompt for a kind of run: task, issue, reply or
+// followup.
 func Compose(kind string, data Data) (string, error) {
 	data.TaskPrompt = strings.ReplaceAll(strings.TrimSpace(data.TaskPrompt), "{{target}}", data.Target)
 	data.Extra = strings.TrimSpace(data.Extra)

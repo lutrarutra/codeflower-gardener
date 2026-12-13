@@ -1,45 +1,49 @@
-// Package run is the record the plan job writes for each run and the agent and
-// publish jobs read: what to check out, how the agent works, where the result
-// goes.
+// Package run is what the planner decides for each piece of work and the
+// worker carries out: which chat, what the agent starts from, where the
+// result goes.
 package run
 
 import (
-	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
 	"regexp"
+	"slices"
 
 	"github.com/lutrarutra/codeflower-gardener/internal/config"
 )
 
 // Kinds of run.
 const (
-	KindTask  = "task"
+	// KindTask starts a chat for a scheduled or dispatched task.
+	KindTask = "task"
+	// KindIssue starts a chat for an issue.
 	KindIssue = "issue"
+	// KindReply starts a chat for a gardener pull request whose own chat is
+	// gone: it reads the pull request's discussion from files.
 	KindReply = "reply"
+	// KindFollowUp continues a chat with what was said since its last run.
+	KindFollowUp = "followup"
 )
 
 // Run is one agent run.
 type Run struct {
-	ID   string `json:"id"`
+	ID string `json:"id"`
+	// Repo is OWNER/NAME.
+	Repo string `json:"repo"`
 	Kind string `json:"kind"`
-	// Task is the scheduled task (task runs, and replies on a task's PR).
+	// Chat is the chat the run starts or continues.
+	Chat string `json:"chat"`
+	// Task is the scheduled task (task runs, and runs on a task's PR).
 	Task string `json:"task,omitempty"`
-	// Issue is the issue the run works on (issue runs, and replies on an
-	// issue's PR).
+	// Issue is the issue the chat works on.
 	Issue int `json:"issue,omitempty"`
-	// PR is the pull request a reply answers.
+	// PR is the pull request the run follows up on.
 	PR int `json:"pr,omitempty"`
-	// Ref is what the agent job checks out: the default branch, or the PR's
-	// head branch.
-	Ref string `json:"ref"`
-	// HeadSHA is the PR head a reply starts from; publish refuses to push if
-	// the branch moved meanwhile.
-	HeadSHA string `json:"head_sha,omitempty"`
 	// Base is the default branch.
 	Base string `json:"base"`
-	// Branch is the branch publish pushes to.
+	// Ref is the branch the agent starts from: the default branch, or the
+	// pull request's branch.
+	Ref string `json:"ref"`
+	// Branch is the branch publish pushes to (always gardener/…).
 	Branch   string          `json:"branch"`
 	Settings config.Settings `json:"settings"`
 	// Check is the task's check command (task runs).
@@ -48,94 +52,69 @@ type Run struct {
 	Output string `json:"output,omitempty"`
 	// Title is the title template (task runs) or the issue's title.
 	Title string `json:"title,omitempty"`
-	// Target is the PR's recorded check output (to skip a target already
-	// proposed), and in the agent job the check's output.
+	// Target is the open pull request's check output, skipped again.
 	Target string `json:"target,omitempty"`
-	// Declined are targets of pull requests people closed without merging;
-	// the agent job skips them.
+	// Declined are targets of pull requests people closed without merging.
 	Declined []string `json:"declined,omitempty"`
+	// Source is the repository's prompt: the task's, or issues.prompt.
+	Source string `json:"source,omitempty"`
+	// Files are the context files the agent reads, by name.
+	Files map[string]string `json:"files,omitempty"`
 	// Request is the request to quote in a reply's prompt; empty when the
-	// agent should read request.md (long requests, reviews with diff comments).
+	// agent should read request.md.
 	Request string `json:"request,omitempty"`
-	// Sender is who started the run (issue and reply runs).
-	Sender string `json:"sender,omitempty"`
-	// Ack is the comment that answers the request; publish replaces its text
-	// with the result.
-	Ack int64 `json:"ack,omitempty"`
-	// Thread is the issue or PR the ack comment is on.
+	// Senders are who asked for the run (issue, reply and follow-up runs).
+	Senders []string `json:"senders,omitempty"`
+	// Ack is the comment publish replaces with the result; Acks are earlier
+	// requests this run answers too (follow-ups asked for while the chat
+	// was busy).
+	Ack  int64   `json:"ack,omitempty"`
+	Acks []int64 `json:"acks,omitempty"`
+	// Thread is the issue or pull request the ack comment is on.
 	Thread int `json:"thread,omitempty"`
-	// RunURL is the workflow run's page.
-	RunURL string `json:"run_url,omitempty"`
+	// Concurrent caps the repository's runs going on at once (0: no cap
+	// but the machine's).
+	Concurrent int `json:"concurrent,omitempty"`
 }
 
-// Matrix is the part of a run the workflow's job matrix carries.
-type Matrix struct {
-	ID  string `json:"id"`
-	Ref string `json:"ref"`
-	// Lock serialises runs on the same task, issue or pull request.
-	Lock  string `json:"lock"`
-	Check bool   `json:"check"`
-}
+var idPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
 
-// Lock is the concurrency key of a run: its task, or its thread.
-func (r Run) Lock() string {
-	switch {
-	case r.Kind == KindTask:
-		return "task-" + r.Task
-	case r.PR > 0:
-		return fmt.Sprintf("pr-%d", r.PR)
-	default:
-		return fmt.Sprintf("issue-%d", r.Issue)
-	}
-}
-
-var idPattern = regexp.MustCompile(`^[a-z0-9-]+$`)
-
-// Validate checks the fields later jobs rely on.
+// Validate checks the fields the worker relies on.
 func (r Run) Validate() error {
-	if !idPattern.MatchString(r.ID) {
-		return fmt.Errorf("run id %q", r.ID)
+	if !idPattern.MatchString(r.ID) || !idPattern.MatchString(r.Chat) {
+		return fmt.Errorf("run %q of chat %q: bad id", r.ID, r.Chat)
 	}
-	if r.Ref == "" || r.Base == "" || r.Branch == "" {
-		return fmt.Errorf("run %s lacks ref, base or branch", r.ID)
+	if r.Repo == "" || r.Base == "" || r.Ref == "" || r.Branch == "" {
+		return fmt.Errorf("run %s lacks its repository, base, ref or branch", r.ID)
 	}
 	return nil
 }
 
-// Directory is a run's folder inside the plan's folder.
-func Directory(root, id string) string { return filepath.Join(root, id) }
-
-// ContextDirectory holds the files the agent reads (mounted read-only).
-func ContextDirectory(root, id string) string { return filepath.Join(root, id, "context") }
-
-// Write saves a run as run.json in its folder.
-func Write(root string, r Run) error {
-	if err := r.Validate(); err != nil {
-		return err
+// Sender is who asked first, or "".
+func (r Run) Sender() string {
+	if len(r.Senders) == 0 {
+		return ""
 	}
-	directory := Directory(root, r.ID)
-	if err := os.MkdirAll(directory, 0o755); err != nil {
-		return err
-	}
-	data, err := json.MarshalIndent(r, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(directory, "run.json"), append(data, '\n'), 0o644)
+	return r.Senders[0]
 }
 
-// Read loads a run's run.json.
-func Read(root, id string) (Run, error) {
-	var r Run
-	if !idPattern.MatchString(id) {
-		return r, fmt.Errorf("run id %q", id)
+// Merge folds a later follow-up on the same chat into this one: the chat
+// will read everything said since its last run anyway, so one run answers
+// both. The later run's acknowledgement becomes the one answered, and this
+// run's is listed among the others.
+func (r *Run) Merge(later Run) {
+	if r.Ack != 0 {
+		r.Acks = append(r.Acks, r.Ack)
 	}
-	data, err := os.ReadFile(filepath.Join(Directory(root, id), "run.json"))
-	if err != nil {
-		return r, err
+	r.Acks = append(r.Acks, later.Acks...)
+	r.Ack, r.Thread, r.ID = later.Ack, later.Thread, later.ID
+	for _, sender := range later.Senders {
+		if !slices.Contains(r.Senders, sender) {
+			r.Senders = append(r.Senders, sender)
+		}
 	}
-	if err := json.Unmarshal(data, &r); err != nil {
-		return r, fmt.Errorf("run.json of %s: %w", id, err)
+	if later.PR != 0 {
+		r.PR, r.Ref, r.Branch = later.PR, later.Ref, later.Branch
 	}
-	return r, r.Validate()
+	r.Settings = later.Settings
 }

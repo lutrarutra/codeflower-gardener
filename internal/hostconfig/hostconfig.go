@@ -1,0 +1,418 @@
+// Package hostconfig is the gardener's own settings on the machine it runs
+// on (serve.yml): which App it acts as, which repositories it serves, where
+// GitHub's webhooks reach it, and how it runs the sandbox. The agents' API
+// keys are in a separate file (secrets.env), never in serve.yml.
+package hostconfig
+
+import (
+	"bufio"
+	"bytes"
+	"errors"
+	"fmt"
+	"net"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+
+	"go.yaml.in/yaml/v3"
+)
+
+// Config is serve.yml.
+type Config struct {
+	// Listen is where the webhook server listens (127.0.0.1:8787).
+	Listen string `yaml:"listen,omitempty"`
+	// PublicURL is the address GitHub reaches the server at (a tunnel or a
+	// reverse proxy); serve points the App's webhook at PublicURL/webhook.
+	PublicURL string `yaml:"public_url,omitempty"`
+	App       App    `yaml:"app"`
+	// Engine is docker or podman.
+	Engine string `yaml:"engine,omitempty"`
+	// Parallel is how many agent runs go on at once on this machine.
+	Parallel int `yaml:"parallel,omitempty"`
+	// Secrets is the file of the agents' API keys (KEY=value lines).
+	Secrets string `yaml:"secrets,omitempty"`
+	// State holds the chats' folders and the server's state.
+	State string `yaml:"state,omitempty"`
+	// ProjectsDir holds the code flower projects, one per repository
+	// (gardener-OWNER-NAME); codeflower's own default when empty.
+	ProjectsDir string `yaml:"projects_dir,omitempty"`
+	// Codeflower is the codeflower command.
+	Codeflower string `yaml:"codeflower,omitempty"`
+	// CheckImage is the image tasks' check commands run in; the newest
+	// code flower sandbox image on the machine when empty.
+	CheckImage string `yaml:"check_image,omitempty"`
+	// Repos are the repositories served, OWNER/NAME.
+	Repos []string `yaml:"repos"`
+
+	// path is the file the config was read from; relative paths in it are
+	// relative to its folder.
+	path string
+}
+
+// App is the gardener's GitHub App.
+type App struct {
+	ID       int64  `yaml:"id"`
+	ClientID string `yaml:"client_id,omitempty"`
+	// Key is the private key file, WebhookSecret the file of the webhook's
+	// secret.
+	Key           string `yaml:"key"`
+	WebhookSecret string `yaml:"webhook_secret"`
+}
+
+// Defaults.
+const (
+	DefaultListen   = "127.0.0.1:8787"
+	DefaultEngine   = "docker"
+	DefaultParallel = 2
+	FileName        = "serve.yml"
+	SecretsName     = "secrets.env"
+)
+
+// Directory is the gardener's config folder (~/.config/codeflower-gardener
+// on Linux).
+func Directory() (string, error) {
+	base, err := os.UserConfigDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(base, "codeflower-gardener"), nil
+}
+
+// DefaultPath is serve.yml in Directory.
+func DefaultPath() (string, error) {
+	directory, err := Directory()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(directory, FileName), nil
+}
+
+// DefaultState is where the chats live: $XDG_DATA_HOME/codeflower-gardener,
+// else ~/.local/share/codeflower-gardener.
+func DefaultState() string {
+	if data := os.Getenv("XDG_DATA_HOME"); data != "" {
+		return filepath.Join(data, "codeflower-gardener")
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".local", "share", "codeflower-gardener")
+}
+
+// Load reads and checks serve.yml.
+func Load(path string) (*Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("%s does not exist: set the gardener up with `codeflower-gardener init`", path)
+		}
+		return nil, err
+	}
+	c, err := Parse(data)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	c.path, _ = filepath.Abs(path)
+	return c, nil
+}
+
+// Parse reads serve.yml's text, rejecting unknown keys.
+func Parse(data []byte) (*Config, error) {
+	c := &Config{}
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	decoder.KnownFields(true)
+	if err := decoder.Decode(c); err != nil {
+		return nil, err
+	}
+	return c, c.Validate()
+}
+
+var repoPattern = regexp.MustCompile(`^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$`)
+
+// Validate checks the settings.
+func (c *Config) Validate() error {
+	var problems []string
+	if c.App.ID <= 0 {
+		problems = append(problems, "app.id is missing")
+	}
+	if c.App.Key == "" {
+		problems = append(problems, "app.key (the App's private key file) is missing")
+	}
+	if c.App.WebhookSecret == "" {
+		problems = append(problems, "app.webhook_secret (the file of the webhook's secret) is missing")
+	}
+	if c.Listen != "" {
+		if _, _, err := net.SplitHostPort(c.Listen); err != nil {
+			problems = append(problems, fmt.Sprintf("listen %q is not HOST:PORT", c.Listen))
+		}
+	}
+	if c.PublicURL != "" {
+		u, err := url.Parse(c.PublicURL)
+		if err != nil || u.Scheme != "https" || u.Host == "" {
+			problems = append(problems, fmt.Sprintf("public_url %q must be an https:// address", c.PublicURL))
+		}
+	}
+	if c.Engine != "" && c.Engine != "docker" && c.Engine != "podman" {
+		problems = append(problems, fmt.Sprintf("engine %q: choose docker or podman", c.Engine))
+	}
+	if c.Parallel < 0 {
+		problems = append(problems, "parallel must be 1 or more")
+	}
+	seen := map[string]bool{}
+	for _, repo := range c.Repos {
+		switch {
+		case !repoPattern.MatchString(repo):
+			problems = append(problems, fmt.Sprintf("repos: %q is not OWNER/NAME", repo))
+		case seen[strings.ToLower(repo)]:
+			problems = append(problems, fmt.Sprintf("repos: %s is listed twice", repo))
+		}
+		seen[strings.ToLower(repo)] = true
+	}
+	if len(problems) > 0 {
+		return errors.New(strings.Join(problems, "; "))
+	}
+	return nil
+}
+
+// Path is the file the config was read from.
+func (c *Config) Path() string { return c.path }
+
+// SetPath sets the file the config is saved to and its paths are relative
+// to.
+func (c *Config) SetPath(path string) { c.path, _ = filepath.Abs(path) }
+
+// resolve makes a path from the config absolute: ~ is the home folder, and a
+// relative path is relative to the config's folder.
+func (c *Config) resolve(path string) string {
+	if path == "" {
+		return ""
+	}
+	if path == "~" || strings.HasPrefix(path, "~/") {
+		home, _ := os.UserHomeDir()
+		path = filepath.Join(home, strings.TrimPrefix(path, "~"))
+	}
+	if !filepath.IsAbs(path) && c.path != "" {
+		path = filepath.Join(filepath.Dir(c.path), path)
+	}
+	return path
+}
+
+// ListenAddress is Listen or its default.
+func (c *Config) ListenAddress() string { return first(c.Listen, DefaultListen) }
+
+// EngineName is Engine or its default.
+func (c *Config) EngineName() string { return first(c.Engine, DefaultEngine) }
+
+// Workers is Parallel or its default.
+func (c *Config) Workers() int {
+	if c.Parallel > 0 {
+		return c.Parallel
+	}
+	return DefaultParallel
+}
+
+// StateDirectory is State, resolved, or its default.
+func (c *Config) StateDirectory() string {
+	if c.State == "" {
+		return DefaultState()
+	}
+	return c.resolve(c.State)
+}
+
+// ProjectsDirectory is ProjectsDir resolved, or ~/codeflower/projects
+// (codeflower's default).
+func (c *Config) ProjectsDirectory() string {
+	if c.ProjectsDir == "" {
+		home, _ := os.UserHomeDir()
+		return filepath.Join(home, "codeflower", "projects")
+	}
+	return c.resolve(c.ProjectsDir)
+}
+
+// CodeflowerCommand is Codeflower or "codeflower".
+func (c *Config) CodeflowerCommand() string {
+	return first(c.resolveCommand(c.Codeflower), "codeflower")
+}
+
+func (c *Config) resolveCommand(command string) string {
+	if strings.ContainsRune(command, '/') {
+		return c.resolve(command)
+	}
+	return command
+}
+
+// KeyFile, SecretFile and SecretsFile are the resolved paths of the App's
+// key, the webhook's secret and the agents' keys.
+func (c *Config) KeyFile() string    { return c.resolve(c.App.Key) }
+func (c *Config) SecretFile() string { return c.resolve(c.App.WebhookSecret) }
+func (c *Config) SecretsFile() string {
+	return c.resolve(first(c.Secrets, SecretsName))
+}
+
+// Serves reports whether a repository is one of Repos (case aside, as
+// GitHub's names).
+func (c *Config) Serves(repo string) bool {
+	return slices.ContainsFunc(c.Repos, func(r string) bool { return strings.EqualFold(r, repo) })
+}
+
+// Canonical is the repository as Repos spells it, or repo itself.
+func (c *Config) Canonical(repo string) string {
+	for _, r := range c.Repos {
+		if strings.EqualFold(r, repo) {
+			return r
+		}
+	}
+	return repo
+}
+
+// AddRepo adds a repository unless it is there.
+func (c *Config) AddRepo(repo string) bool {
+	if c.Serves(repo) {
+		return false
+	}
+	c.Repos = append(c.Repos, repo)
+	return true
+}
+
+// ProjectName is the code flower project of a repository.
+func ProjectName(repo string) string {
+	return "gardener-" + strings.ToLower(strings.ReplaceAll(repo, "/", "-"))
+}
+
+// ProjectDirectory is the code flower project folder of a repository.
+func (c *Config) ProjectDirectory(repo string) string {
+	return filepath.Join(c.ProjectsDirectory(), ProjectName(repo))
+}
+
+const header = `# codeflower-gardener's settings on this machine (see its README).
+# Run it with: codeflower-gardener serve
+`
+
+// Save writes the config to its path (0600: it names the key files).
+func (c *Config) Save() error {
+	if c.path == "" {
+		return errors.New("the config has no path")
+	}
+	if err := c.Validate(); err != nil {
+		return err
+	}
+	data, err := yaml.Marshal(c)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(c.path), 0o700); err != nil {
+		return err
+	}
+	return writeAtomically(c.path, append([]byte(header), data...), 0o600)
+}
+
+// ReadSecret reads a one-line secret file (the webhook's secret).
+func ReadSecret(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	secret := strings.TrimSpace(string(data))
+	if secret == "" {
+		return "", fmt.Errorf("%s is empty", path)
+	}
+	return secret, nil
+}
+
+var secretLine = regexp.MustCompile(`^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$`)
+
+// ReadSecrets reads a KEY=value file: blank lines and # comments are
+// skipped, and a value may be quoted. A missing file is no secrets.
+func ReadSecrets(path string) (map[string]string, error) {
+	secrets := map[string]string{}
+	file, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return secrets, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	if info, err := file.Stat(); err == nil && info.Mode().Perm()&0o077 != 0 {
+		return nil, fmt.Errorf("%s can be read by other users: chmod 600 it", path)
+	}
+	scanner := bufio.NewScanner(file)
+	number := 0
+	for scanner.Scan() {
+		number++
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		match := secretLine.FindStringSubmatch(line)
+		if match == nil {
+			return nil, fmt.Errorf("%s:%d is not KEY=value", path, number)
+		}
+		value := strings.TrimSpace(match[2])
+		if len(value) >= 2 && (value[0] == '"' || value[0] == '\'') && value[len(value)-1] == value[0] {
+			value = value[1 : len(value)-1]
+		}
+		secrets[match[1]] = value
+	}
+	return secrets, scanner.Err()
+}
+
+// SetSecret writes or replaces one KEY=value line, keeping the file 0600.
+func SetSecret(path, key, value string) error {
+	var lines []string
+	if data, err := os.ReadFile(path); err == nil {
+		for _, line := range strings.Split(strings.TrimRight(string(data), "\n"), "\n") {
+			if match := secretLine.FindStringSubmatch(strings.TrimSpace(line)); match != nil && match[1] == key {
+				continue
+			}
+			lines = append(lines, line)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	} else {
+		lines = append(lines, "# The agents' API keys for codeflower-gardener. Keep this file private (0600).")
+	}
+	lines = append(lines, key+"="+value)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	return writeAtomically(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600)
+}
+
+// WriteFile writes a private file (a key or a secret), 0600.
+func WriteFile(path string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	return writeAtomically(path, data, 0o600)
+}
+
+func writeAtomically(path string, data []byte, mode os.FileMode) error {
+	temporary, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(temporary.Name())
+	if _, err := temporary.Write(data); err != nil {
+		temporary.Close()
+		return err
+	}
+	if err := temporary.Chmod(mode); err != nil {
+		temporary.Close()
+		return err
+	}
+	if err := temporary.Close(); err != nil {
+		return err
+	}
+	return os.Rename(temporary.Name(), path)
+}
+
+func first(values ...string) string {
+	for _, value := range values {
+		if value != "" {
+			return value
+		}
+	}
+	return ""
+}

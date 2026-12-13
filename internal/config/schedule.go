@@ -133,13 +133,20 @@ func (s *Schedule) matches(t time.Time) bool {
 	}
 }
 
-// DueInHour reports whether the schedule fires in the clock hour (UTC) that
-// contains now. The gardener's workflow runs once an hour, so a schedule
-// counts in whole hours: a task runs at most once per hour.
-func (s *Schedule) DueInHour(now time.Time) bool {
-	start := now.UTC().Truncate(time.Hour)
-	for minute := range 60 {
-		if s.matches(start.Add(time.Duration(minute) * time.Minute)) {
+// maxCatchUp is the longest window DueBetween looks back over.
+const maxCatchUp = 7 * 24 * time.Hour
+
+// DueBetween reports whether the schedule fires at a minute after from and
+// up to to (UTC): the minutes since the gardener last looked, including those
+// it missed while it was not running (at most a week back). A schedule that
+// fired several times in the window counts once.
+func (s *Schedule) DueBetween(from, to time.Time) bool {
+	to = to.UTC().Truncate(time.Minute)
+	if from.IsZero() || to.Sub(from) > maxCatchUp {
+		from = to.Add(-time.Minute)
+	}
+	for minute := from.UTC().Truncate(time.Minute).Add(time.Minute); !minute.After(to); minute = minute.Add(time.Minute) {
+		if s.matches(minute) {
 			return true
 		}
 	}

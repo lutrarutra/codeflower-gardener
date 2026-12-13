@@ -1,6 +1,7 @@
-// Package preflight checks an agent's credential before a run starts, so a
-// missing or rejected key stops the run with a clear message instead of
-// failing after the sandbox has started.
+// Package preflight checks an agent's API key before a run starts, so a
+// rejected key stops the run with a clear message instead of failing after
+// the sandbox has started. An agent without a key uses the sign-in stored in
+// the repository's code flower project, which only the run itself can test.
 package preflight
 
 import (
@@ -13,7 +14,7 @@ import (
 
 // Credential is a secret an agent can sign in with.
 type Credential struct {
-	// Variable is the environment variable (the repository secret's name).
+	// Variable is the environment variable (its name in secrets.env).
 	Variable string
 	// Kind is api_key or oauth_token.
 	Kind string
@@ -76,17 +77,9 @@ func (c *Checker) Choose(agent string) (Credential, string, bool) {
 
 // Check tests an agent's credential.
 func (c *Checker) Check(ctx context.Context, agent string) Result {
-	credentials, known := Credentials[agent]
-	if !known {
-		return Result{Agent: agent, Message: fmt.Sprintf("the gardener cannot sign in %s yet", agent)}
-	}
 	credential, value, found := c.Choose(agent)
 	if !found {
-		names := make([]string, len(credentials))
-		for index, credential := range credentials {
-			names[index] = credential.Variable
-		}
-		return Result{Agent: agent, Message: fmt.Sprintf("%s needs one of these repository secrets, and none is set: %s", agent, strings.Join(names, ", "))}
+		return Result{Agent: agent, OK: true, Message: "no API key is set, so it uses the sign-in stored in the repository's project (`codeflower-gardener login`)"}
 	}
 	result := Result{Agent: agent, Variable: credential.Variable, OK: true}
 	if credential.Kind == "oauth_token" && !strings.HasPrefix(value, "sk-ant-oat") {

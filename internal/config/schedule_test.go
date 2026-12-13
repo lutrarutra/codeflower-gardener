@@ -13,6 +13,31 @@ func at(text string) time.Time {
 	return t
 }
 
+// dueInHour is whether a schedule fires in the clock hour around t.
+func dueInHour(s *Schedule, t time.Time) bool {
+	start := t.UTC().Truncate(time.Hour)
+	return s.DueBetween(start.Add(-time.Minute), start.Add(59*time.Minute))
+}
+
+func TestDueBetween(t *testing.T) {
+	schedule, _ := ParseSchedule("30 3 * * *")
+	if !schedule.DueBetween(at("2026-12-12 03:29"), at("2026-12-12 03:30")) {
+		t.Error("the minute itself is due")
+	}
+	if schedule.DueBetween(at("2026-12-12 03:30"), at("2026-12-12 03:31")) {
+		t.Error("a minute already looked at is not due again")
+	}
+	if !schedule.DueBetween(at("2026-12-10 12:00"), at("2026-12-12 01:00")) {
+		t.Error("a slot missed while the gardener was down is caught up")
+	}
+	if schedule.DueBetween(at("2026-11-01 00:00"), at("2026-12-12 01:00")) {
+		t.Error("past a week, only the last minute counts")
+	}
+	if schedule.DueBetween(time.Time{}, at("2026-12-12 03:31")) {
+		t.Error("with no last look, only the current minute counts")
+	}
+}
+
 func TestCronDueInHour(t *testing.T) {
 	cases := []struct {
 		expression string
@@ -38,7 +63,7 @@ func TestCronDueInHour(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", c.expression, err)
 		}
-		if got := schedule.DueInHour(at(c.now)); got != c.due {
+		if got := dueInHour(schedule, at(c.now)); got != c.due {
 			t.Errorf("%q at %s: due %v, want %v", c.expression, c.now, got, c.due)
 		}
 	}
@@ -76,7 +101,7 @@ func TestAliasSlotsAreStableAndSpread(t *testing.T) {
 	count := func(s *Schedule, days int) int {
 		n := 0
 		for hour := 0; hour < days*24; hour++ {
-			if s.DueInHour(start.Add(time.Duration(hour) * time.Hour)) {
+			if dueInHour(s, start.Add(time.Duration(hour)*time.Hour)) {
 				n++
 			}
 		}

@@ -1,6 +1,7 @@
-// Command codeflower-gardener runs coding agents on a GitHub repository from
-// GitHub Actions: scheduled tasks, labelled issues and follow-ups on its pull
-// requests, with the agent in the code flower sandbox.
+// Command codeflower-gardener runs coding agents on GitHub repositories from
+// your own machine: scheduled tasks, labelled issues and follow-ups, each a
+// chat in the repository's code flower project, with the agent in the code
+// flower sandbox.
 package main
 
 import (

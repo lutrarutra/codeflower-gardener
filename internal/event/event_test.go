@@ -7,9 +7,8 @@ func TestParse(t *testing.T) {
 		name, payload string
 		want          Event
 	}{
-		{"schedule", `{"schedule":"23 * * * *"}`, Event{Kind: Schedule}},
-		{"issues", `{"action":"labeled","label":{"name":"gardener"},"issue":{"number":4},"sender":{"login":"a","type":"User"}}`,
-			Event{Kind: IssueLabeled, Number: 4, Label: "gardener"}},
+		{"issues", `{"action":"labeled","label":{"name":"gardener"},"issue":{"number":4},"sender":{"login":"a","type":"User"},"repository":{"full_name":"o/r"}}`,
+			Event{Kind: IssueLabeled, Repo: "o/r", Number: 4, Label: "gardener"}},
 		{"issues", `{"action":"opened","issue":{"number":4}}`, Event{Kind: Unsupported}},
 		{"issue_comment", `{"action":"created","issue":{"number":5},"comment":{"id":9,"body":"hi"}}`,
 			Event{Kind: IssueComment, Number: 5, CommentID: 9, CommentKind: "issue", Body: "hi"}},
@@ -21,7 +20,7 @@ func TestParse(t *testing.T) {
 		{"push", `{}`, Event{Kind: Unsupported}},
 	}
 	for _, c := range cases {
-		got, err := Parse(c.name, []byte(c.payload), "")
+		got, err := Parse(c.name, []byte(c.payload))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -30,8 +29,8 @@ func TestParse(t *testing.T) {
 			t.Errorf("%s %s: %+v, want %+v", c.name, c.payload, got, c.want)
 		}
 	}
-	dispatch, _ := Parse("workflow_dispatch", []byte(`{}`), " deps ")
-	if dispatch.Kind != Dispatch || dispatch.Task != "deps" {
+	dispatch := Dispatched("o/r", " deps ")
+	if dispatch.Kind != Dispatch || dispatch.Task != "deps" || dispatch.Repo != "o/r" {
 		t.Fatalf("dispatch %+v", dispatch)
 	}
 }

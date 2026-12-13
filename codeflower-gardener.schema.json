@@ -14,7 +14,8 @@
       "additionalProperties": false,
       "properties": {
         "runs_per_day": { "type": "integer", "minimum": 0, "description": "Issue and reply runs in the whole repository in 24 hours (0: no limit)." },
-        "runs_per_thread": { "type": "integer", "minimum": 0, "description": "Runs on one issue or pull request (0: no limit)." }
+        "runs_per_thread": { "type": "integer", "minimum": 0, "description": "Runs on one issue or pull request (0: no limit)." },
+        "concurrent": { "type": "integer", "minimum": 0, "description": "This repository's runs at once on the gardener's machine (0: as many as its parallel allows)." }
       }
     },
     "trigger": { "type": "string", "pattern": "^[@/]", "default": "@codeflower-gardener", "description": "The mention that starts issue runs and follow-ups." },
@@ -27,7 +28,7 @@
       "allOf": [{ "$ref": "#/$defs/settings" }],
       "type": "object",
       "unevaluatedProperties": false,
-      "description": "Issue runs: label an issue, or mention the trigger on it.",
+      "description": "Issue runs: label an issue, or mention the trigger on it. Each issue is a chat; later mentions on it or its pull request continue that chat.",
       "properties": {
         "enabled": { "type": "boolean", "description": "Issue runs are off unless true." },
         "label": { "type": "string", "default": "gardener" },
@@ -39,7 +40,7 @@
       "allOf": [{ "$ref": "#/$defs/settings" }],
       "type": "object",
       "unevaluatedProperties": false,
-      "description": "Follow-ups on the gardener's pull requests. Agent and model always come from the pull request.",
+      "description": "Follow-ups on the gardener's pull requests: a mention continues the chat that made the pull request. Agent and model always come from that chat.",
       "properties": {
         "enabled": { "type": "boolean", "default": true },
         "access": { "$ref": "#/$defs/access" },
@@ -55,7 +56,7 @@
         "agent": { "enum": ["claude", "codex", "dsh"] },
         "model": { "type": "string", "description": "The agent's model, as the agent names it (e.g. opus)." },
         "effort": { "type": "string", "description": "Reasoning effort the agent offers (low, medium, high, max)." },
-        "max_rounds": { "type": "integer", "minimum": 1, "description": "How often the agent is sent back to unfinished work." },
+        "max_rounds": { "type": "integer", "minimum": 1, "description": "Turns per run at most: the first, plus being sent back to unfinished work." },
         "timeout": { "type": "string", "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$", "description": "e.g. 90m or 1h30m." },
         "options": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Other agent settings by id." },
         "setup": { "type": "string", "description": "A hint: the command that installs the repository's dependencies." },
@@ -82,11 +83,11 @@
       "properties": {
         "schedule": {
           "type": "string",
-          "description": "daily, weekly, monthly (each in a slot of its own), or a five-field cron expression in UTC, counted in whole hours.",
+          "description": "daily, weekly, monthly (each in a slot of its own), or a five-field cron expression in UTC.",
           "anyOf": [{ "enum": ["daily", "weekly", "monthly"] }, { "pattern": "^\\S+ \\S+ \\S+ \\S+ \\S+$" }]
         },
         "prompt": { "type": "string", "description": "The task's Markdown prompt in the repository; {{target}} is the check's output." },
-        "check": { "type": "string", "description": "A command run before the agent, without secrets; empty output skips the run, its last line is {{target}}." },
+        "check": { "type": "string", "description": "A command run before the agent in the sandbox image, on a read-only clone without secrets; empty output skips the run, its last line is {{target}}." },
         "output": { "enum": ["pull-request", "issue"], "default": "pull-request" },
         "title": { "type": "string", "description": "The pull request's or issue's title; {{target}} is replaced." }
       }

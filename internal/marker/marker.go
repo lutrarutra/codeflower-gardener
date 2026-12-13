@@ -1,6 +1,7 @@
 // Package marker reads and writes the hidden note the gardener leaves in the
 // pull requests, issues and comments it writes, so later runs know what they
-// came from without any saved state.
+// came from: the chat a pull request belongs to, and the runs counted
+// towards the limits.
 package marker
 
 import (
@@ -23,6 +24,9 @@ type Marker struct {
 	Target string `json:"target,omitempty"`
 	// Run is the run's id (on ack comments).
 	Run string `json:"run,omitempty"`
+	// Chat is the chat that made a pull request, which follow-ups on it
+	// continue.
+	Chat string `json:"chat,omitempty"`
 }
 
 const prefix = "<!-- codeflower-gardener "

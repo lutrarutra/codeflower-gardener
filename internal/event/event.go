@@ -1,12 +1,13 @@
-// Package event reads the GitHub Actions event that started the workflow.
+// Package event reads the GitHub webhook events the gardener acts on, and
+// stands for the ones it makes itself (a task's schedule, a dispatch).
 package event
 
 import (
 	"encoding/json"
 	"fmt"
-	"os"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/lutrarutra/codeflower-gardener/internal/github"
 )
@@ -26,7 +27,9 @@ const (
 
 // Event is what the gardener needs from a payload.
 type Event struct {
-	Kind   string
+	Kind string
+	// Repo is the repository, OWNER/NAME.
+	Repo   string
 	Sender github.User
 	// Number is the issue's or pull request's number.
 	Number int
@@ -42,12 +45,18 @@ type Event struct {
 	ReviewState string
 	// Task is the task named in a dispatch.
 	Task string
+	// Since is, for a schedule, when the gardener last looked: tasks due
+	// after it and up to now run.
+	Since time.Time
 }
 
 type payload struct {
-	Action string      `json:"action"`
-	Sender github.User `json:"sender"`
-	Label  *struct {
+	Action     string      `json:"action"`
+	Sender     github.User `json:"sender"`
+	Repository *struct {
+		FullName string `json:"full_name"`
+	} `json:"repository"`
+	Label *struct {
 		Name string `json:"name"`
 	} `json:"label"`
 	Issue *struct {
@@ -68,28 +77,17 @@ type payload struct {
 	} `json:"review"`
 }
 
-// Read parses the event file of an event name (GITHUB_EVENT_NAME,
-// GITHUB_EVENT_PATH). task is the dispatch input.
-func Read(name, path, task string) (Event, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return Event{}, err
-	}
-	return Parse(name, data, task)
-}
-
-// Parse reads an event payload.
-func Parse(name string, data []byte, task string) (Event, error) {
+// Parse reads a webhook's payload; name is its X-GitHub-Event header.
+func Parse(name string, data []byte) (Event, error) {
 	var p payload
 	if err := json.Unmarshal(data, &p); err != nil {
 		return Event{}, fmt.Errorf("event payload: %w", err)
 	}
 	e := Event{Kind: Unsupported, Sender: p.Sender}
+	if p.Repository != nil {
+		e.Repo = p.Repository.FullName
+	}
 	switch name {
-	case "schedule":
-		e.Kind = Schedule
-	case "workflow_dispatch":
-		e.Kind, e.Task = Dispatch, strings.TrimSpace(task)
 	case "issues":
 		if p.Action == "labeled" && p.Issue != nil && p.Label != nil && p.Issue.PullRequest == nil {
 			e.Kind, e.Number, e.Label = IssueLabeled, p.Issue.Number, p.Label.Name
@@ -109,6 +107,18 @@ func Parse(name string, data []byte, task string) (Event, error) {
 		}
 	}
 	return e, nil
+}
+
+// Scheduled is the event of a repository's schedule coming round: the tasks
+// due since the gardener last looked.
+func Scheduled(repo string, since time.Time) Event {
+	return Event{Kind: Schedule, Repo: repo, Since: since}
+}
+
+// Dispatched is the event of someone on the gardener's machine running a task
+// (or doctor) by hand.
+func Dispatched(repo, task string) Event {
+	return Event{Kind: Dispatch, Repo: repo, Task: strings.TrimSpace(task)}
 }
 
 // Mentions reports whether a text mentions the trigger phrase as a whole word

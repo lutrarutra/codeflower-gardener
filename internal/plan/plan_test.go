@@ -2,12 +2,11 @@ package plan
 
 import (
 	"context"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/lutrarutra/codeflower-gardener/internal/chats"
 	"github.com/lutrarutra/codeflower-gardener/internal/config"
 	"github.com/lutrarutra/codeflower-gardener/internal/event"
 	"github.com/lutrarutra/codeflower-gardener/internal/fakegh"
@@ -48,6 +47,7 @@ replies:
 type fixture struct {
 	gh      *fakegh.GitHub
 	planner *Planner
+	store   *chats.Store
 	env     map[string]string
 }
 
@@ -59,9 +59,9 @@ func setup(t *testing.T, configText string) *fixture {
 	gh.Files[".github/gardener/audit.md"] = "Audit."
 	gh.Files[".github/gardener/issue.md"] = "Add a test."
 	gh.Roles = map[string]string{"maintainer": "maintain", "writer": "write", "reader": "read"}
-	f := &fixture{gh: gh, env: map[string]string{"ANTHROPIC_API_KEY": "key"}}
+	f := &fixture{gh: gh, env: map[string]string{"ANTHROPIC_API_KEY": "key"}, store: &chats.Store{Root: t.TempDir()}}
 	f.planner = &Planner{
-		API: gh, Repo: repo, Bot: gh.Bot.Login, RunURL: "https://github.test/run/1", Out: t.TempDir(),
+		API: gh, Repo: repo, Bot: gh.Bot.Login, Chats: f.store,
 		// No network in tests: an unreachable provider is only a warning.
 		Checker: &preflight.Checker{Getenv: func(name string) string { return f.env[name] }, Endpoints: map[string]string{"claude": "http://127.0.0.1:1", "codex": "http://127.0.0.1:1"}},
 		Now:     func() time.Time { return gh.Now },
@@ -80,30 +80,58 @@ func (f *fixture) plan(t *testing.T, e event.Event) Result {
 	return result
 }
 
-func ids(result Result) string {
+// started records a chat whose session exists.
+func (f *fixture) started(t *testing.T, chat chats.Chat) {
+	t.Helper()
+	chat.Repo = repo
+	if chat.TaskFolder == "" {
+		chat.TaskFolder = "/projects/gardener-owner-repo/tasks/x"
+	}
+	if err := f.store.Save(&chat); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func chatsOf(result Result) string {
 	var out []string
 	for _, r := range result.Runs {
-		out = append(out, r.ID)
+		out = append(out, r.Kind+":"+r.Chat)
 	}
 	return strings.Join(out, ",")
 }
 
+func byTask(result Result, task string) run.Run {
+	for _, r := range result.Runs {
+		if r.Task == task {
+			return r
+		}
+	}
+	return run.Run{}
+}
+
+func schedule(f *fixture) event.Event {
+	return event.Scheduled(repo, f.gh.Now.Add(-30*time.Minute))
+}
+
 func TestScheduleRunsTheDueTasks(t *testing.T) {
 	f := setup(t, baseConfig)
-	result := f.plan(t, event.Event{Kind: event.Schedule})
-	if got := ids(result); got != "task-bump,task-deps" {
+	result := f.plan(t, schedule(f))
+	if got := chatsOf(result); got != "task:task-bump-20261212-1023,task:task-deps-20261212-1023" {
 		t.Fatalf("runs %q, notes %v", got, result.Notes)
 	}
-	r, err := run.Read(f.planner.Out, "task-deps")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if r.Ref != "main" || r.Branch != "gardener/deps" || r.Settings.Agent != "claude" || r.Settings.Model != "opus" || r.Output != "pull-request" {
+	r := byTask(result, "deps")
+	if r.Repo != repo || r.Ref != "main" || r.Branch != "gardener/deps" || r.Settings.Agent != "claude" || r.Settings.Model != "opus" || r.Output != "pull-request" {
 		t.Fatalf("run %+v", r)
 	}
-	text, _ := os.ReadFile(filepath.Join(f.planner.Out, "task-deps", "prompt.md"))
-	if string(text) != "Update the dependencies." {
-		t.Fatalf("prompt source %q", text)
+	if r.Source != "Update the dependencies." {
+		t.Fatalf("prompt source %q", r.Source)
+	}
+	if err := r.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	// The minutes already looked at do not run again.
+	if result := f.plan(t, event.Scheduled(repo, f.gh.Now)); len(result.Runs) != 0 {
+		t.Fatalf("ran again: %v", chatsOf(result))
 	}
 }
 
@@ -111,47 +139,49 @@ func TestScheduleSkipsATaskWithAnOpenPR(t *testing.T) {
 	f := setup(t, baseConfig)
 	f.gh.AddPR(7, "gardener/deps", f.gh.Bot.Login, marker.Encode(marker.Marker{Kind: "task", Task: "deps"}), "open", repo)
 	held := f.gh.AddPR(8, "gardener/bump", f.gh.Bot.Login, marker.Encode(marker.Marker{Kind: "task", Task: "bump", Target: "1.2.0"}), "open", repo)
-	closed := f.gh.AddPR(6, "gardener/bump", f.gh.Bot.Login, marker.Encode(marker.Marker{Kind: "task", Task: "bump", Target: "1.1.0"}), "closed", repo)
-	_ = closed
-	result := f.plan(t, event.Event{Kind: event.Schedule})
-	if got := ids(result); got != "task-bump" {
-		t.Fatalf("runs %q, notes %v", got, result.Notes)
+	f.gh.AddPR(6, "gardener/bump", f.gh.Bot.Login, marker.Encode(marker.Marker{Kind: "task", Task: "bump", Target: "1.1.0"}), "closed", repo)
+	result := f.plan(t, schedule(f))
+	if len(result.Runs) != 1 || result.Runs[0].Task != "bump" {
+		t.Fatalf("runs %q, notes %v", chatsOf(result), result.Notes)
 	}
-	r, _ := run.Read(f.planner.Out, "task-bump")
+	r := result.Runs[0]
 	if r.Target != "1.2.0" || len(r.Declined) != 1 || r.Declined[0] != "1.1.0" {
 		t.Fatalf("a checked task carries the open target and the declined ones: %+v", r)
 	}
 	held.Labels = []github.Label{{Name: NeedsDecision}}
-	f.planner.Out = t.TempDir()
-	if result := f.plan(t, event.Event{Kind: event.Schedule}); len(result.Runs) != 0 {
-		t.Fatalf("a PR waiting for a decision holds its task: %v", ids(result))
+	if result := f.plan(t, schedule(f)); len(result.Runs) != 0 {
+		t.Fatalf("a PR waiting for a decision holds its task: %v", chatsOf(result))
 	}
 }
 
 func TestDispatchForcesATask(t *testing.T) {
 	f := setup(t, baseConfig)
 	f.gh.AddPR(7, "gardener/audit", f.gh.Bot.Login, marker.Encode(marker.Marker{Kind: "task", Task: "audit"}), "open", repo)
-	if got := ids(f.plan(t, event.Event{Kind: event.Dispatch, Task: "audit"})); got != "task-audit" {
+	if got := chatsOf(f.plan(t, event.Dispatched(repo, "audit"))); got != "task:task-audit-20261212-1023" {
 		t.Fatalf("runs %q", got)
 	}
-	if _, err := f.planner.Plan(context.Background(), event.Event{Kind: event.Dispatch, Task: "nope"}); err == nil || !strings.Contains(err.Error(), "no task") {
+	if _, err := f.planner.Plan(context.Background(), event.Dispatched(repo, "nope")); err == nil || !strings.Contains(err.Error(), "no task") {
 		t.Fatalf("unknown task: %v", err)
 	}
 }
 
-func TestTaskWithoutCredentialFails(t *testing.T) {
+func TestTaskWithoutAKeyUsesTheProjectSignIn(t *testing.T) {
 	f := setup(t, baseConfig)
 	f.env = map[string]string{}
-	result := f.plan(t, event.Event{Kind: event.Dispatch, Task: "deps"})
-	if len(result.Runs) != 0 || len(result.Failures) != 1 || !strings.Contains(result.Failures[0], "ANTHROPIC_API_KEY") {
+	if result := f.plan(t, event.Dispatched(repo, "deps")); len(result.Runs) != 1 {
 		t.Fatalf("%+v", result)
+	}
+	f.env = map[string]string{"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-api03-x"}
+	result := f.plan(t, event.Dispatched(repo, "deps"))
+	if len(result.Runs) != 0 || len(result.Failures) != 1 || !strings.Contains(result.Failures[0], "setup-token") {
+		t.Fatalf("a malformed token: %+v", result)
 	}
 }
 
 func TestDoctor(t *testing.T) {
 	f := setup(t, baseConfig)
 	delete(f.gh.Files, ".github/gardener/audit.md")
-	result := f.plan(t, event.Event{Kind: event.Dispatch, Task: "doctor"})
+	result := f.plan(t, event.Dispatched(repo, "doctor"))
 	if len(result.Runs) != 0 {
 		t.Fatal("doctor starts no run")
 	}
@@ -164,7 +194,7 @@ func TestDoctor(t *testing.T) {
 }
 
 func issueEvent(sender string) event.Event {
-	return event.Event{Kind: event.IssueLabeled, Number: 12, Label: "gardener", Sender: user(sender)}
+	return event.Event{Kind: event.IssueLabeled, Repo: repo, Number: 12, Label: "gardener", Sender: user(sender)}
 }
 
 func addIssue(f *fixture) {
@@ -172,26 +202,22 @@ func addIssue(f *fixture) {
 	f.gh.CommentsOn[12] = []github.Comment{{ID: 1, Body: "Same here", User: user("reader"), CreatedAt: f.gh.Now.Add(-time.Hour)}}
 }
 
-func TestIssueRun(t *testing.T) {
+func TestIssueStartsAChat(t *testing.T) {
 	f := setup(t, baseConfig)
 	addIssue(f)
 	result := f.plan(t, issueEvent("maintainer"))
-	if ids(result) != "issue-12" {
-		t.Fatalf("runs %q, notes %v", ids(result), result.Notes)
+	if chatsOf(result) != "issue:issue-12" {
+		t.Fatalf("runs %q, notes %v", chatsOf(result), result.Notes)
 	}
-	r, _ := run.Read(f.planner.Out, "issue-12")
-	if r.Settings.Effort != "max" || r.Branch != "gardener/issue-12" || r.Ack == 0 || r.Thread != 12 || r.Sender != "maintainer" {
+	r := result.Runs[0]
+	if r.Settings.Effort != "max" || r.Branch != "gardener/issue-12" || r.Ack == 0 || r.Thread != 12 || r.Sender() != "maintainer" {
 		t.Fatalf("run %+v", r)
 	}
-	contextDir := run.ContextDirectory(f.planner.Out, "issue-12")
-	issue, _ := os.ReadFile(filepath.Join(contextDir, "issue.md"))
-	thread, _ := os.ReadFile(filepath.Join(contextDir, "thread.md"))
-	if !strings.Contains(string(issue), "@outsider (none)") || !strings.Contains(string(thread), "@reader (read)") {
-		t.Fatalf("authors and roles:\n%s\n%s", issue, thread)
+	if !strings.Contains(r.Files["issue.md"], "@outsider (none)") || !strings.Contains(r.Files["thread.md"], "@reader (read)") {
+		t.Fatalf("authors and roles:\n%s\n%s", r.Files["issue.md"], r.Files["thread.md"])
 	}
-	extra, _ := os.ReadFile(filepath.Join(f.planner.Out, "issue-12", "prompt.md"))
-	if string(extra) != "Add a test." {
-		t.Fatalf("issues.prompt %q", extra)
+	if r.Source != "Add a test." {
+		t.Fatalf("issues.prompt %q", r.Source)
 	}
 	if len(f.gh.Reactions) != 1 || f.gh.Reactions[0] != "issue#12:eyes" {
 		t.Fatalf("reactions %v", f.gh.Reactions)
@@ -199,6 +225,42 @@ func TestIssueRun(t *testing.T) {
 	comments := f.gh.BotComments(12)
 	if len(comments) != 1 || !strings.Contains(comments[0], "Working on it") {
 		t.Fatalf("acknowledgement %v", comments)
+	}
+	if m, _ := marker.Find(comments[0]); m.Kind != "ack" || m.Chat != "issue-12" || m.Run != r.ID {
+		t.Fatalf("ack marker %+v", m)
+	}
+}
+
+func TestIssueMentionContinuesItsChat(t *testing.T) {
+	f := setup(t, baseConfig)
+	addIssue(f)
+	// The agent asked a question in the issue's chat; the answer mentions
+	// the gardener.
+	f.started(t, chats.Chat{ID: "issue-12", Kind: run.KindIssue, Issue: 12, Branch: "gardener/issue-12", Agent: "codex", Model: "gpt-6", Effort: "high"})
+	f.env["OPENAI_API_KEY"] = "key"
+	comment := event.Event{Kind: event.IssueComment, Repo: repo, Number: 12, CommentID: 55, CommentKind: "issue", Body: "@codeflower-gardener yes, the CLI", Sender: user("maintainer")}
+	result := f.plan(t, comment)
+	if chatsOf(result) != "followup:issue-12" {
+		t.Fatalf("runs %q, notes %v", chatsOf(result), result.Notes)
+	}
+	r := result.Runs[0]
+	if r.Settings.Agent != "codex" || r.Settings.Model != "gpt-6" || r.Settings.Effort != "low" {
+		t.Fatalf("the chat's agent and model, replies' effort: %+v", r.Settings)
+	}
+	if r.Ref != "main" || r.PR != 0 || r.Thread != 12 || r.Ack == 0 || len(r.Files) != 0 {
+		t.Fatalf("run %+v", r)
+	}
+	if comments := f.gh.BotComments(12); !strings.Contains(comments[len(comments)-1], "Continuing the chat") {
+		t.Fatalf("acknowledgement %v", comments)
+	}
+}
+
+func TestAChatThatNeverStartedIsStartedAgain(t *testing.T) {
+	f := setup(t, baseConfig)
+	addIssue(f)
+	f.store.Save(&chats.Chat{ID: "issue-12", Repo: repo, Kind: run.KindIssue})
+	if result := f.plan(t, issueEvent("maintainer")); chatsOf(result) != "issue:issue-12" {
+		t.Fatalf("runs %q", chatsOf(result))
 	}
 }
 
@@ -222,7 +284,7 @@ func TestIssueAccess(t *testing.T) {
 		t.Fatalf("outsiders must not get answers: %v", comments)
 	}
 	// Bots never start runs.
-	if result := f.plan(t, event.Event{Kind: event.IssueLabeled, Number: 12, Label: "gardener", Sender: github.User{Login: "x[bot]", Type: "Bot"}}); len(result.Runs) != 0 {
+	if result := f.plan(t, event.Event{Kind: event.IssueLabeled, Repo: repo, Number: 12, Label: "gardener", Sender: github.User{Login: "x[bot]", Type: "Bot"}}); len(result.Runs) != 0 {
 		t.Fatal("a bot started a run")
 	}
 }
@@ -233,7 +295,7 @@ func TestIssueUsersList(t *testing.T) {
 	if result := f.plan(t, issueEvent("maintainer")); len(result.Runs) != 0 {
 		t.Fatal("only listed users may start runs")
 	}
-	if result := f.plan(t, issueEvent("writer")); ids(result) != "issue-12" {
+	if result := f.plan(t, issueEvent("writer")); chatsOf(result) != "issue:issue-12" {
 		t.Fatalf("the listed user: %v", result.Notes)
 	}
 }
@@ -251,12 +313,12 @@ func TestIssueSwitches(t *testing.T) {
 	if result := f.plan(t, other); len(result.Runs) != 0 {
 		t.Fatal("another label started a run")
 	}
-	comment := event.Event{Kind: event.IssueComment, Number: 12, CommentID: 55, CommentKind: "issue", Body: "thoughts?", Sender: user("maintainer")}
+	comment := event.Event{Kind: event.IssueComment, Repo: repo, Number: 12, CommentID: 55, CommentKind: "issue", Body: "thoughts?", Sender: user("maintainer")}
 	if result := f.plan(t, comment); len(result.Runs) != 0 {
 		t.Fatal("a comment without the mention started a run")
 	}
 	comment.Body = "@codeflower-gardener please fix this"
-	if result := f.plan(t, comment); ids(result) != "issue-12" {
+	if result := f.plan(t, comment); chatsOf(result) != "issue:issue-12" {
 		t.Fatalf("a mention: %v", result.Notes)
 	}
 }
@@ -265,7 +327,6 @@ func TestIssueLimitIsSaidOnce(t *testing.T) {
 	f := setup(t, baseConfig)
 	addIssue(f)
 	for range 2 {
-		f.planner.Out = t.TempDir()
 		if result := f.plan(t, issueEvent("maintainer")); len(result.Runs) != 1 {
 			t.Fatalf("within the limit: %v", result.Notes)
 		}
@@ -286,55 +347,76 @@ func TestIssueLimitIsSaidOnce(t *testing.T) {
 	}
 }
 
-func TestIssueWithoutCredentialExplains(t *testing.T) {
+func TestIssueWithARejectedCredentialExplains(t *testing.T) {
 	f := setup(t, baseConfig)
 	addIssue(f)
-	f.env = map[string]string{}
+	f.env = map[string]string{"CLAUDE_CODE_OAUTH_TOKEN": "not-a-token"}
 	if result := f.plan(t, issueEvent("maintainer")); len(result.Runs) != 0 {
-		t.Fatal("started without a credential")
+		t.Fatal("started with a malformed token")
 	}
 	comments := f.gh.BotComments(12)
-	if len(comments) != 1 || !strings.Contains(comments[0], "cannot start") || !strings.Contains(comments[0], "ANTHROPIC_API_KEY") {
+	if len(comments) != 1 || !strings.Contains(comments[0], "cannot start") || !strings.Contains(comments[0], "doctor") {
 		t.Fatalf("explanation %v", comments)
 	}
 }
 
-func gardenerPR(f *fixture, number int) *github.PullRequest {
-	body := "Summary.\n" + marker.Encode(marker.Marker{Kind: "task", Task: "deps", Agent: "codex", Model: "gpt-6", Effort: "high"})
+func gardenerPR(f *fixture, number int, chat string) *github.PullRequest {
+	body := "Summary.\n" + marker.Encode(marker.Marker{Kind: "task", Task: "deps", Agent: "codex", Model: "gpt-6", Effort: "high", Chat: chat})
 	return f.gh.AddPR(number, "gardener/deps", f.gh.Bot.Login, body, "open", repo)
 }
 
-func TestReplyRun(t *testing.T) {
+func TestPRMentionContinuesTheChatThatMadeIt(t *testing.T) {
 	f := setup(t, baseConfig)
 	f.env["OPENAI_API_KEY"] = "key"
-	gardenerPR(f, 20)
+	f.started(t, chats.Chat{ID: "task-deps-20261210-1000", Kind: run.KindTask, Task: "deps", Branch: "gardener/deps", Agent: "codex", Model: "gpt-6", Effort: "high"})
+	gardenerPR(f, 20, "task-deps-20261210-1000")
+	e := event.Event{Kind: event.PRComment, Repo: repo, Number: 20, CommentID: 5, CommentKind: "issue", Body: "@codeflower-gardener rename it", Sender: user("writer")}
+	result := f.plan(t, e)
+	if chatsOf(result) != "followup:task-deps-20261210-1000" {
+		t.Fatalf("runs %q, notes %v", chatsOf(result), result.Notes)
+	}
+	r := result.Runs[0]
+	if r.PR != 20 || r.Ref != "gardener/deps" || r.Branch != "gardener/deps" || r.Thread != 20 || r.Task != "deps" || r.Settings.Agent != "codex" {
+		t.Fatalf("run %+v", r)
+	}
+	if f.gh.Reactions[len(f.gh.Reactions)-1] != "issue:5:eyes" {
+		t.Fatalf("reactions %v", f.gh.Reactions)
+	}
+}
+
+func TestPRWithoutItsChatStartsOneFromTheDiscussion(t *testing.T) {
+	f := setup(t, strings.Replace(baseConfig, "runs_per_thread: 2", "runs_per_thread: 3", 1))
+	f.env["OPENAI_API_KEY"] = "key"
+	gardenerPR(f, 20, "task-deps-gone")
 	f.gh.CommentsOn[20] = []github.Comment{{ID: 70, Body: "Earlier summary" + marker.Encode(marker.Marker{Kind: "ack", Run: "x"}), User: f.gh.Bot, CreatedAt: f.gh.Now.Add(-2 * time.Hour)}}
 	line := 14
 	f.gh.ReviewCommentsOn[20] = []github.ReviewComment{{ID: 81, PullRequestReviewID: 9, Body: "Use a constant", User: user("writer"), Path: "src/a.go", Line: &line, DiffHunk: "@@ -1 +1 @@\n-x\n+y", CreatedAt: f.gh.Now}}
 	f.gh.ReviewsOn[20] = []github.Review{{ID: 9, Body: "", State: "CHANGES_REQUESTED", User: user("writer"), SubmittedAt: f.gh.Now}}
-	result := f.plan(t, event.Event{Kind: event.PRReview, Number: 20, CommentID: 9, CommentKind: "review", ReviewState: "changes_requested", Sender: user("writer")})
-	if ids(result) != "reply-20-9" {
-		t.Fatalf("runs %q, notes %v", ids(result), result.Notes)
+	result := f.plan(t, event.Event{Kind: event.PRReview, Repo: repo, Number: 20, CommentID: 9, CommentKind: "review", ReviewState: "changes_requested", Sender: user("writer")})
+	if chatsOf(result) != "reply:pr-20" {
+		t.Fatalf("runs %q, notes %v", chatsOf(result), result.Notes)
 	}
-	r, _ := run.Read(f.planner.Out, "reply-20-9")
+	r := result.Runs[0]
 	if r.Settings.Agent != "codex" || r.Settings.Model != "gpt-6" || r.Settings.Effort != "low" {
 		t.Fatalf("the PR's agent and model, replies' effort: %+v", r.Settings)
 	}
-	if r.Ref != "gardener/deps" || r.HeadSHA != "headsha" || r.Request != "" {
+	if r.Ref != "gardener/deps" || r.Request != "" {
 		t.Fatalf("run %+v", r)
 	}
-	contextDir := run.ContextDirectory(f.planner.Out, r.ID)
-	request, _ := os.ReadFile(filepath.Join(contextDir, "request.md"))
-	thread, _ := os.ReadFile(filepath.Join(contextDir, "thread.md"))
-	task, _ := os.ReadFile(filepath.Join(contextDir, "task.md"))
-	if !strings.Contains(string(request), "src/a.go:14") || !strings.Contains(string(request), "Use a constant") {
-		t.Fatalf("request.md:\n%s", request)
+	if !strings.Contains(r.Files["request.md"], "src/a.go:14") || !strings.Contains(r.Files["request.md"], "Use a constant") {
+		t.Fatalf("request.md:\n%s", r.Files["request.md"])
 	}
-	if !strings.Contains(string(thread), "Earlier summary") || strings.Contains(string(thread), "codeflower-gardener {") {
-		t.Fatalf("thread.md keeps the summaries and drops the markers:\n%s", thread)
+	if !strings.Contains(r.Files["thread.md"], "Earlier summary") || strings.Contains(r.Files["thread.md"], "codeflower-gardener {") {
+		t.Fatalf("thread.md keeps the summaries and drops the markers:\n%s", r.Files["thread.md"])
 	}
-	if string(task) != "Update the dependencies." {
-		t.Fatalf("task.md %q", task)
+	if r.Files["task.md"] != "Update the dependencies." {
+		t.Fatalf("task.md %q", r.Files["task.md"])
+	}
+	// Once that chat started, the next mention continues it.
+	f.started(t, chats.Chat{ID: "pr-20", Kind: run.KindReply, PR: 20, Branch: "gardener/deps", Agent: "codex"})
+	e := event.Event{Kind: event.PRComment, Repo: repo, Number: 20, CommentID: 6, CommentKind: "issue", Body: "@codeflower-gardener and the docs", Sender: user("writer")}
+	if got := chatsOf(f.plan(t, e)); got != "followup:pr-20" {
+		t.Fatalf("runs %q, notes %v", got, f.plan(t, e).Notes)
 	}
 }
 
@@ -344,7 +426,7 @@ func TestReplyIgnoresOtherPRs(t *testing.T) {
 	f.gh.AddPR(31, "gardener/deps", "writer", marker.Encode(marker.Marker{Kind: "task", Task: "deps"}), "open", repo)
 	f.gh.AddPR(32, "gardener/deps", f.gh.Bot.Login, marker.Encode(marker.Marker{Kind: "task", Task: "deps"}), "open", "fork/repo")
 	for _, number := range []int{30, 31, 32} {
-		e := event.Event{Kind: event.PRComment, Number: number, CommentID: 5, CommentKind: "issue", Body: "@codeflower-gardener go", Sender: user("writer")}
+		e := event.Event{Kind: event.PRComment, Repo: repo, Number: number, CommentID: 5, CommentKind: "issue", Body: "@codeflower-gardener go", Sender: user("writer")}
 		if result := f.plan(t, e); len(result.Runs) != 0 {
 			t.Fatalf("#%d: %v", number, result.Notes)
 		}
@@ -353,44 +435,46 @@ func TestReplyIgnoresOtherPRs(t *testing.T) {
 
 func TestReplyNeedsTheMention(t *testing.T) {
 	f := setup(t, baseConfig)
-	gardenerPR(f, 20)
+	gardenerPR(f, 20, "")
 	f.env["OPENAI_API_KEY"] = "key"
-	e := event.Event{Kind: event.PRComment, Number: 20, CommentID: 5, CommentKind: "issue", Body: "looks good", Sender: user("writer")}
+	e := event.Event{Kind: event.PRComment, Repo: repo, Number: 20, CommentID: 5, CommentKind: "issue", Body: "looks good", Sender: user("writer")}
 	if result := f.plan(t, e); len(result.Runs) != 0 {
 		t.Fatal("no mention")
 	}
-	review := event.Event{Kind: event.PRReview, Number: 20, CommentID: 6, CommentKind: "review", ReviewState: "approved", Sender: user("writer")}
+	review := event.Event{Kind: event.PRReview, Repo: repo, Number: 20, CommentID: 6, CommentKind: "review", ReviewState: "approved", Sender: user("writer")}
 	if result := f.plan(t, review); len(result.Runs) != 0 {
 		t.Fatal("an approval is no request")
 	}
 	e.Body = "@codeflower-gardener rename it"
 	result := f.plan(t, e)
-	if ids(result) != "reply-20-5" {
+	if chatsOf(result) != "reply:pr-20" {
 		t.Fatalf("%v", result.Notes)
 	}
-	if r, _ := run.Read(f.planner.Out, "reply-20-5"); r.Request != "@codeflower-gardener rename it" {
-		t.Fatalf("request %q", r.Request)
-	}
-	if f.gh.Reactions[len(f.gh.Reactions)-1] != "issue:5:eyes" {
-		t.Fatalf("reactions %v", f.gh.Reactions)
+	if result.Runs[0].Request != "@codeflower-gardener rename it" {
+		t.Fatalf("request %q", result.Runs[0].Request)
 	}
 }
 
 func TestIssueWithOpenPRContinuesThere(t *testing.T) {
 	f := setup(t, baseConfig)
 	addIssue(f)
-	body := marker.Encode(marker.Marker{Kind: "issue", Issue: 12, Agent: "claude", Model: "opus", Effort: "max"})
+	f.started(t, chats.Chat{ID: "issue-12", Kind: run.KindIssue, Issue: 12, Branch: "gardener/issue-12", Agent: "claude", Model: "opus", Effort: "max"})
+	body := marker.Encode(marker.Marker{Kind: "issue", Issue: 12, Agent: "claude", Model: "opus", Effort: "max", Chat: "issue-12"})
 	f.gh.AddPR(40, "gardener/issue-12", f.gh.Bot.Login, body, "open", repo)
 	result := f.plan(t, issueEvent("maintainer"))
-	if len(result.Runs) != 1 || result.Runs[0].Kind != run.KindReply || result.Runs[0].PR != 40 {
+	if chatsOf(result) != "followup:issue-12" || result.Runs[0].PR != 40 || result.Runs[0].Issue != 12 {
 		t.Fatalf("runs %+v, notes %v", result.Runs, result.Notes)
-	}
-	contextDir := run.ContextDirectory(f.planner.Out, result.Runs[0].ID)
-	if _, err := os.Stat(filepath.Join(contextDir, "issue-thread.md")); err != nil {
-		t.Fatal("the issue's discussion goes with the reply")
 	}
 	if !strings.Contains(result.Runs[0].Request, "labelled issue #12 again") {
 		t.Fatalf("request %q", result.Runs[0].Request)
+	}
+}
+
+func TestRunsCarryTheConcurrencyLimit(t *testing.T) {
+	f := setup(t, strings.Replace(baseConfig, "runs_per_thread: 2", "runs_per_thread: 2\n  concurrent: 1", 1))
+	result := f.plan(t, event.Dispatched(repo, "deps"))
+	if len(result.Runs) != 1 || result.Runs[0].Concurrent != 1 {
+		t.Fatalf("%+v", result.Runs)
 	}
 }
 
@@ -401,7 +485,10 @@ func TestNoConfig(t *testing.T) {
 	if result := f.plan(t, issueEvent("maintainer")); len(result.Runs) != 0 {
 		t.Fatal("ran without a config")
 	}
-	if _, err := f.planner.Plan(context.Background(), event.Event{Kind: event.Schedule}); err == nil {
-		t.Fatal("a schedule without a config is an error")
+	if result := f.plan(t, schedule(f)); len(result.Runs) != 0 || len(result.Notes) != 0 {
+		t.Fatal("a repository without a config has no schedule, quietly")
+	}
+	if _, err := f.planner.Plan(context.Background(), event.Dispatched(repo, "deps")); err == nil {
+		t.Fatal("a dispatch without a config is an error")
 	}
 }

@@ -1,18 +1,16 @@
-// Package publish is the publish job: with the App's token and no AI, it
-// applies the agent's patch, pushes the branch, and opens or updates the pull
-// request, the task's issue, or the answer to a request. It never runs code
-// from the repository.
+// Package publish puts a run's result on GitHub: it commits what the agent
+// changed with the chat's trusted git directory, pushes the gardener branch,
+// and opens or updates the pull request, the task's issue, or the answer to
+// a request. It never runs code from the repository.
 package publish
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -35,6 +33,13 @@ type API interface {
 	EnsureLabel(ctx context.Context, name, color, description string) error
 }
 
+// Git commits and pushes; *workspace.Workspace has it.
+type Git interface {
+	Commit(ctx context.Context, message, name, email string) (string, error)
+	Push(ctx context.Context, branch string, force bool) error
+	RemoteHead(ctx context.Context, branch string) (string, error)
+}
+
 // Label marks the gardener's pull requests and issues.
 const Label = "gardener"
 
@@ -45,27 +50,34 @@ var Forbidden = []string{".github/workflows/"}
 // Publisher publishes one run.
 type Publisher struct {
 	API API
-	// Repo is the checkout to commit in; its origin pushes with the App token.
-	Repo string
-	// Bot is the gardener's login and BotID its user id, for the commit author.
+	Git Git
+	// Bot is the gardener's login and BotID its user id, for the commit
+	// author.
 	Bot   string
 	BotID int64
-	Log   io.Writer
+	// Project is the code flower project the chat is in, for the footer.
+	Project string
+	// Web is GitHub's site, for links (https://github.com).
+	Web string
+	Log io.Writer
 }
 
-// Outcome says what publishing did, for the job summary.
+// Outcome says what publishing did.
 type Outcome struct {
 	Message string
-	// Failed makes the publish job fail: the run did not finish, or its
-	// result could not be published.
+	// Failed is set when the run did not finish or its result could not be
+	// published.
 	Failed bool
+	// PR is the pull request the work is on now; Head the commit pushed.
+	PR   int
+	Head string
 }
 
 // Publish publishes a run's result folder.
 func (p *Publisher) Publish(ctx context.Context, r run.Run, resultDir string) (Outcome, error) {
 	status, err := agentrun.ReadStatus(resultDir)
 	if errors.Is(err, os.ErrNotExist) {
-		return p.failed(ctx, r, "the agent job ended without a result (see the run's log)")
+		return p.Fail(ctx, r, "the run ended without a result (see the gardener's log)")
 	}
 	if err != nil {
 		return Outcome{}, err
@@ -80,26 +92,36 @@ func (p *Publisher) Publish(ctx context.Context, r run.Run, resultDir string) (O
 	switch status.Exit {
 	case 0, 2: // done, or not done: publish what there is, and say so
 	case 3:
-		return p.failed(ctx, r, "the agent was not signed in: its credential was refused when the run started")
+		return p.Fail(ctx, r, fmt.Sprintf("%s is not signed in. Whoever runs the gardener can sign it in with `codeflower-gardener login %s`, or add its API key to the gardener's secrets.env", r.Settings.Agent, repoOf(r)))
 	case 130:
-		return p.failed(ctx, r, fmt.Sprintf("the run hit its time limit (%s)", r.Settings.Timeout.String()))
+		return p.Fail(ctx, r, fmt.Sprintf("the run was interrupted or hit its time limit (%s)", r.Settings.Timeout.String()))
 	default:
-		return p.failed(ctx, r, fmt.Sprintf("codeflower task failed (exit %d)", status.Exit))
+		if strings.Contains(status.Message, agentrun.LeaseMessage) {
+			return p.Fail(ctx, r, "the chat is open in a window (VS Code or codeflower client) on the gardener's machine. Close it there, then mention me again")
+		}
+		reason := fmt.Sprintf("codeflower task failed (exit %d)", status.Exit)
+		if status.Message != "" {
+			reason += ": " + status.Message
+		}
+		return p.Fail(ctx, r, reason)
 	}
 	if status.Exit == 2 {
 		summary = "> [!WARNING]\n> The agent did not finish the work: it judged it impossible, or ran out of rounds or time. What it did is below.\n\n" + summary
 	}
+	if status.Refused != "" {
+		return p.Fail(ctx, r, status.Refused)
+	}
 	if bad := forbidden(status.Files); len(bad) > 0 {
-		return p.failed(ctx, r, fmt.Sprintf("the agent changed %s, which the gardener never pushes", strings.Join(bad, ", ")))
+		return p.Fail(ctx, r, fmt.Sprintf("the agent changed %s, which the gardener never pushes", strings.Join(bad, ", ")))
 	}
 
-	footer := Footer(r, usage)
+	footer := p.Footer(r, usage)
 	switch {
-	case r.Kind == run.KindReply:
-		return p.reply(ctx, r, resultDir, status, summary, footer)
+	case r.PR != 0:
+		return p.reply(ctx, r, status, summary, footer)
 	case status.Changed:
-		return p.pullRequest(ctx, r, resultDir, status, title(r, result, status), summary, footer)
-	case r.Kind == run.KindIssue:
+		return p.pullRequest(ctx, r, status, title(r, result, status), summary, footer)
+	case r.Issue != 0:
 		return p.answer(ctx, r, "I made no changes.\n\n"+summary, footer)
 	case r.Output == "issue":
 		return p.taskIssue(ctx, r, status, title(r, result, status), summary, footer)
@@ -108,15 +130,19 @@ func (p *Publisher) Publish(ctx context.Context, r run.Run, resultDir string) (O
 	}
 }
 
-// pullRequest commits the patch on the run's branch from the base commit,
-// force-pushes it, and opens or updates the pull request.
-func (p *Publisher) pullRequest(ctx context.Context, r run.Run, resultDir string, status agentrun.Status, title, summary, footer string) (Outcome, error) {
-	if err := p.commit(ctx, r, resultDir, status.Base, title, true); err != nil {
-		return p.failed(ctx, r, err.Error())
+func repoOf(r run.Run) string { return r.Repo }
+
+// pullRequest commits the changes on the run's branch from the commit the
+// agent started from, force-pushes it, and opens or updates the pull
+// request.
+func (p *Publisher) pullRequest(ctx context.Context, r run.Run, status agentrun.Status, title, summary, footer string) (Outcome, error) {
+	head, err := p.commit(ctx, r, title, true)
+	if err != nil {
+		return p.Fail(ctx, r, err.Error())
 	}
-	m := marker.Marker{Kind: r.Kind, Task: r.Task, Issue: r.Issue, Agent: r.Settings.Agent, Model: r.Settings.Model, Effort: r.Settings.Effort, Target: status.Target}
+	m := marker.Marker{Kind: originKind(r), Task: r.Task, Issue: r.Issue, Agent: r.Settings.Agent, Model: r.Settings.Model, Effort: r.Settings.Effort, Target: status.Target, Chat: r.Chat}
 	body := summary
-	if r.Kind == run.KindIssue {
+	if r.Issue != 0 {
 		body = fmt.Sprintf("Closes #%d\n\n%s", r.Issue, summary)
 	}
 	body = body + "\n\n" + footer + "\n" + marker.Encode(m)
@@ -141,36 +167,45 @@ func (p *Publisher) pullRequest(ctx context.Context, r run.Run, resultDir string
 	if err := p.API.EnsureLabel(ctx, Label, "2da44e", "Made by codeflower-gardener"); err == nil {
 		_ = p.API.AddLabels(ctx, number, []string{Label})
 	}
-	if r.Kind == run.KindIssue {
+	if r.Issue != 0 {
 		if _, err := p.answer(ctx, r, fmt.Sprintf("I opened #%d for this. Comment there to ask for changes.\n\n%s", number, summary), footer); err != nil {
 			return Outcome{}, err
 		}
 	}
-	return Outcome{Message: fmt.Sprintf("Pull request #%d: %s", number, url)}, nil
+	return Outcome{Message: fmt.Sprintf("Pull request #%d: %s", number, url), PR: number, Head: head}, nil
 }
 
-// reply commits the patch on the pull request's branch, which must not have
-// moved since the plan, and answers the request.
-func (p *Publisher) reply(ctx context.Context, r run.Run, resultDir string, status agentrun.Status, summary, footer string) (Outcome, error) {
+// originKind is the kind a pull request's marker records: what its chat
+// was started for.
+func originKind(r run.Run) string {
+	if r.Issue != 0 {
+		return run.KindIssue
+	}
+	return run.KindTask
+}
+
+// reply commits the changes on the pull request's branch, which must still
+// be where the agent started, and answers the request.
+func (p *Publisher) reply(ctx context.Context, r run.Run, status agentrun.Status, summary, footer string) (Outcome, error) {
 	if !status.Changed {
-		return p.answer(ctx, r, "I made no changes.\n\n"+summary, footer)
+		outcome, err := p.answer(ctx, r, "I made no changes.\n\n"+summary, footer)
+		outcome.PR, outcome.Head = r.PR, status.Base
+		return outcome, err
 	}
-	if status.Base != r.HeadSHA {
-		return p.failed(ctx, r, fmt.Sprintf("the agent started from %s, not from the pull request's head %s", short(status.Base), short(r.HeadSHA)))
-	}
-	head, err := p.git(ctx, nil, "ls-remote", "origin", "refs/heads/"+r.Branch)
+	head, err := p.Git.RemoteHead(ctx, r.Branch)
 	if err != nil {
 		return Outcome{}, err
 	}
-	if fields := strings.Fields(head); len(fields) == 0 || fields[0] != r.HeadSHA {
-		return p.failed(ctx, r, "the branch moved while I was working, so I did not push my changes. Mention me again to start over from the new commits")
+	if head != status.Base {
+		return p.Fail(ctx, r, "the branch moved while I was working, so I did not push my changes. Mention me again to go on from the new commits")
 	}
-	firstLine := fmt.Sprintf("Follow-up for @%s", r.Sender)
-	if err := p.commit(ctx, r, resultDir, r.HeadSHA, firstLine, false); err != nil {
-		return p.failed(ctx, r, err.Error())
+	sha, err := p.commit(ctx, r, "Follow-up for @"+strings.Join(r.Senders, ", @"), false)
+	if err != nil {
+		return p.Fail(ctx, r, err.Error())
 	}
-	sha, _ := p.git(ctx, nil, "rev-parse", "HEAD")
-	return p.answer(ctx, r, fmt.Sprintf("I pushed %s.\n\n%s", sha, summary), footer)
+	outcome, err := p.answer(ctx, r, fmt.Sprintf("I pushed %s.\n\n%s", sha, summary), footer)
+	outcome.PR, outcome.Head = r.PR, sha
+	return outcome, err
 }
 
 // taskIssue writes a task's report as its issue: the open one with its
@@ -179,7 +214,7 @@ func (p *Publisher) taskIssue(ctx context.Context, r run.Run, status agentrun.St
 	if err := p.API.EnsureLabel(ctx, Label, "2da44e", "Made by codeflower-gardener"); err != nil {
 		return Outcome{}, err
 	}
-	m := marker.Marker{Kind: run.KindTask, Task: r.Task, Agent: r.Settings.Agent, Model: r.Settings.Model, Target: status.Target}
+	m := marker.Marker{Kind: run.KindTask, Task: r.Task, Agent: r.Settings.Agent, Model: r.Settings.Model, Target: status.Target, Chat: r.Chat}
 	body := summary + "\n\n" + footer + "\n" + marker.Encode(m)
 	issues, err := p.API.Issues(ctx, Label)
 	if err != nil {
@@ -204,9 +239,10 @@ func (p *Publisher) taskIssue(ctx context.Context, r run.Run, status agentrun.St
 }
 
 // answer replaces the acknowledgement with the result (or writes a new
-// comment when there is none).
+// comment when there is none); earlier requests the run also answered point
+// to it.
 func (p *Publisher) answer(ctx context.Context, r run.Run, text, footer string) (Outcome, error) {
-	body := text + "\n\n" + footer + "\n" + marker.Encode(marker.Marker{Kind: "ack", Run: r.ID})
+	body := text + "\n\n" + footer + "\n" + marker.Encode(marker.Marker{Kind: "ack", Run: r.ID, Chat: r.Chat})
 	if r.Thread == 0 {
 		return Outcome{Message: text}, nil
 	}
@@ -217,54 +253,50 @@ func (p *Publisher) answer(ctx context.Context, r run.Run, text, footer string) 
 	} else if _, err := p.API.CreateComment(ctx, r.Thread, body); err != nil {
 		return Outcome{}, err
 	}
+	if len(r.Acks) > 0 {
+		link := fmt.Sprintf("%s/%s/issues/%d#issuecomment-%d", p.web(), r.Repo, r.Thread, r.Ack)
+		for _, earlier := range r.Acks {
+			note := fmt.Sprintf("🌱 Answered together with a later request: [see the answer](%s).\n\n%s", link,
+				marker.Encode(marker.Marker{Kind: "ack", Run: r.ID, Chat: r.Chat}))
+			if err := p.API.UpdateComment(ctx, earlier, note); err != nil && p.Log != nil {
+				fmt.Fprintf(p.Log, "%s: updating comment %d: %v\n", r.Repo, earlier, err)
+			}
+		}
+	}
 	return Outcome{Message: fmt.Sprintf("Answered on #%d.", r.Thread)}, nil
 }
 
-// failed reports a run that could not be published: on its thread for issue
-// and reply runs, and as a failed job always.
-func (p *Publisher) failed(ctx context.Context, r run.Run, reason string) (Outcome, error) {
-	text := "⚠️ The gardener could not finish: " + reason + "."
-	if r.RunURL != "" {
-		text += fmt.Sprintf(" [See the run](%s).", r.RunURL)
+func (p *Publisher) web() string {
+	if p.Web == "" {
+		return "https://github.com"
 	}
+	return strings.TrimSuffix(p.Web, "/")
+}
+
+// Fail reports a run that could not be carried out or published, on its
+// thread when it has one.
+func (p *Publisher) Fail(ctx context.Context, r run.Run, reason string) (Outcome, error) {
+	text := "⚠️ The gardener could not finish: " + strings.TrimSuffix(reason, ".") + "."
 	if r.Thread != 0 {
-		if _, err := p.answer(ctx, r, text, ""); err != nil {
+		if _, err := p.answer(ctx, r, text, p.Footer(r, Usage{})); err != nil {
 			return Outcome{}, err
 		}
 	}
 	return Outcome{Message: text, Failed: true}, nil
 }
 
-// commit applies the patch on top of base and pushes the branch.
-func (p *Publisher) commit(ctx context.Context, r run.Run, resultDir, base, title string, force bool) error {
-	patch := filepath.Join(resultDir, agentrun.PatchFile)
-	if _, err := p.git(ctx, nil, "checkout", "--quiet", "--detach", base); err != nil {
-		return fmt.Errorf("the commit the agent started from is not here: %w", err)
-	}
-	if _, err := p.git(ctx, nil, "apply", "--index", "--binary", "--whitespace=nowarn", patch); err != nil {
-		return fmt.Errorf("the agent's changes do not apply: %w", err)
-	}
-	staged, err := p.git(ctx, nil, "diff", "--cached", "--name-only")
-	if err != nil {
-		return err
-	}
-	if bad := forbidden(strings.Split(staged, "\n")); len(bad) > 0 {
-		return fmt.Errorf("the agent changed %s, which the gardener never pushes", strings.Join(bad, ", "))
-	}
+// commit commits what the agent changed and pushes the run's branch.
+func (p *Publisher) commit(ctx context.Context, r run.Run, title string, force bool) (string, error) {
 	name, email := p.identity()
 	message := title + "\n\n" + fmt.Sprintf("Made by codeflower-gardener with %s.", agentText(r))
-	env := []string{"GIT_AUTHOR_NAME=" + name, "GIT_AUTHOR_EMAIL=" + email, "GIT_COMMITTER_NAME=" + name, "GIT_COMMITTER_EMAIL=" + email}
-	if _, err := p.git(ctx, env, "commit", "--quiet", "--no-verify", "-m", message); err != nil {
-		return err
+	sha, err := p.Git.Commit(ctx, message, name, email)
+	if err != nil {
+		return "", err
 	}
-	args := []string{"push", "--quiet", "origin", "HEAD:refs/heads/" + r.Branch}
-	if force {
-		args = []string{"push", "--quiet", "--force", "origin", "HEAD:refs/heads/" + r.Branch}
+	if err := p.Git.Push(ctx, r.Branch, force); err != nil {
+		return "", fmt.Errorf("pushing %s: %w", r.Branch, err)
 	}
-	if _, err := p.git(ctx, nil, args...); err != nil {
-		return fmt.Errorf("pushing %s: %w", r.Branch, err)
-	}
-	return nil
+	return sha, nil
 }
 
 func (p *Publisher) identity() (string, string) {
@@ -275,21 +307,6 @@ func (p *Publisher) identity() (string, string) {
 		return p.Bot, fmt.Sprintf("%d+%s@users.noreply.github.com", p.BotID, p.Bot)
 	}
 	return p.Bot, p.Bot + "@users.noreply.github.com"
-}
-
-func (p *Publisher) git(ctx context.Context, env []string, args ...string) (string, error) {
-	// No hooks, no filters from the repository's config: nothing from the
-	// repository runs here.
-	full := append([]string{"-c", "core.hooksPath=/dev/null", "-c", "core.quotepath=off"}, args...)
-	command := exec.CommandContext(ctx, "git", full...)
-	command.Dir = p.Repo
-	command.Env = append(os.Environ(), env...)
-	var stdout, stderr bytes.Buffer
-	command.Stdout, command.Stderr = &stdout, &stderr
-	if err := command.Run(); err != nil {
-		return "", fmt.Errorf("git %s: %w: %s", args[0], err, strings.TrimSpace(stderr.String()))
-	}
-	return strings.TrimSpace(stdout.String()), nil
 }
 
 func forbidden(files []string) []string {
@@ -309,11 +326,11 @@ func title(r run.Run, result agentrun.AgentResult, status agentrun.Status) strin
 	case r.Kind == run.KindTask && r.Title != "":
 		return strings.ReplaceAll(r.Title, "{{target}}", status.Target)
 	case strings.TrimSpace(result.Title) != "":
-		if r.Kind == run.KindIssue {
+		if r.Issue != 0 {
 			return fmt.Sprintf("%s (#%d)", strings.TrimSpace(result.Title), r.Issue)
 		}
 		return strings.TrimSpace(result.Title)
-	case r.Kind == run.KindIssue:
+	case r.Issue != 0:
 		return fmt.Sprintf("Fix #%d: %s", r.Issue, r.Title)
 	default:
 		return "gardener: " + r.Task
@@ -362,25 +379,25 @@ func readUsage(resultDir string) Usage {
 }
 
 // Footer is the small print under the gardener's texts.
-func Footer(r run.Run, usage Usage) string {
+func (p *Publisher) Footer(r run.Run, usage Usage) string {
 	parts := []string{"🌱 codeflower-gardener"}
-	switch r.Kind {
-	case run.KindTask:
+	switch {
+	case r.Kind == run.KindTask:
 		parts = append(parts, "task `"+r.Task+"`")
-	case run.KindIssue:
+	case r.Kind == run.KindIssue:
 		parts = append(parts, fmt.Sprintf("issue #%d", r.Issue))
-	case run.KindReply:
-		parts = append(parts, "for @"+r.Sender)
+	case len(r.Senders) > 0:
+		parts = append(parts, "for @"+strings.Join(r.Senders, ", @"))
 	}
 	parts = append(parts, agentText(r))
+	if p.Project != "" {
+		parts = append(parts, fmt.Sprintf("chat `%s` in project `%s`", r.Chat, p.Project))
+	}
 	if usage.Tokens > 0 {
 		parts = append(parts, fmt.Sprintf("%s tokens", humanCount(usage.Tokens)))
 	}
 	if usage.Currency != "" {
 		parts = append(parts, fmt.Sprintf("~%.2f %s", usage.Cost, usage.Currency))
-	}
-	if r.RunURL != "" {
-		parts = append(parts, fmt.Sprintf("[run](%s)", r.RunURL))
 	}
 	return "<sub>" + strings.Join(parts, " · ") + "</sub>"
 }
@@ -407,11 +424,4 @@ func humanCount(n int64) string {
 		return fmt.Sprintf("%.0fk", float64(n)/1e3)
 	}
 	return fmt.Sprint(n)
-}
-
-func short(sha string) string {
-	if len(sha) > 7 {
-		return sha[:7]
-	}
-	return sha
 }

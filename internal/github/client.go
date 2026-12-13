@@ -11,29 +11,31 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
+	"regexp"
 	"strings"
 	"time"
 )
 
+// DefaultAPI is github.com's API root.
+const DefaultAPI = "https://api.github.com"
+
 // Client calls the API for one repository.
 type Client struct {
-	// Base is the API root, https://api.github.com by default.
+	// Base is the API root, DefaultAPI when empty.
 	Base string
 	// Repo is OWNER/NAME.
-	Repo  string
+	Repo string
+	// Token is a fixed token; Auth, when set, gives one for each request
+	// instead (installation tokens expire after an hour).
 	Token string
+	Auth  func(ctx context.Context) (string, error)
 	HTTP  *http.Client
 }
 
-// New makes a client from the Actions environment: GITHUB_API_URL and
-// GITHUB_REPOSITORY, with the given token.
-func New(repo, token string) *Client {
-	base := os.Getenv("GITHUB_API_URL")
-	if base == "" {
-		base = "https://api.github.com"
-	}
-	return &Client{Base: base, Repo: repo, Token: token, HTTP: &http.Client{Timeout: 60 * time.Second}}
+// New makes a client for a repository whose requests take their token from
+// auth.
+func New(base, repo string, auth func(ctx context.Context) (string, error)) *Client {
+	return &Client{Base: base, Repo: repo, Auth: auth, HTTP: &http.Client{Timeout: 60 * time.Second}}
 }
 
 // Error is an API answer that was not a success.
@@ -57,24 +59,62 @@ func IsNotFound(err error) bool {
 // Do sends a request; path is relative to the API root, and "{repo}" in it is
 // replaced by the repository. out may be nil.
 func (c *Client) Do(ctx context.Context, method, path string, body, out any) error {
+	_, err := c.do(ctx, method, path, body, out)
+	return err
+}
+
+// DoPage is Do for lists with cursor pagination: it also returns the path of
+// the next page (from the Link header), empty on the last.
+func (c *Client) DoPage(ctx context.Context, method, path string, body, out any) (string, error) {
+	header, err := c.do(ctx, method, path, body, out)
+	if err != nil {
+		return "", err
+	}
+	return nextPage(header.Get("Link"), c.base()), nil
+}
+
+var linkPattern = regexp.MustCompile(`<([^>]+)>;\s*rel="next"`)
+
+func nextPage(link, base string) string {
+	match := linkPattern.FindStringSubmatch(link)
+	if match == nil {
+		return ""
+	}
+	return strings.TrimPrefix(match[1], base)
+}
+
+func (c *Client) base() string {
+	if c.Base == "" {
+		return DefaultAPI
+	}
+	return strings.TrimSuffix(c.Base, "/")
+}
+
+func (c *Client) do(ctx context.Context, method, path string, body, out any) (http.Header, error) {
 	path = strings.ReplaceAll(path, "{repo}", c.Repo)
 	var reader io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		reader = bytes.NewReader(data)
 	}
-	request, err := http.NewRequestWithContext(ctx, method, strings.TrimSuffix(c.Base, "/")+path, reader)
+	request, err := http.NewRequestWithContext(ctx, method, c.base()+path, reader)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	request.Header.Set("Accept", "application/vnd.github+json")
 	request.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	request.Header.Set("User-Agent", "codeflower-gardener")
-	if c.Token != "" {
-		request.Header.Set("Authorization", "Bearer "+c.Token)
+	token := c.Token
+	if c.Auth != nil {
+		if token, err = c.Auth(ctx); err != nil {
+			return nil, err
+		}
+	}
+	if token != "" {
+		request.Header.Set("Authorization", "Bearer "+token)
 	}
 	if body != nil {
 		request.Header.Set("Content-Type", "application/json")
@@ -85,12 +125,12 @@ func (c *Client) Do(ctx context.Context, method, path string, body, out any) err
 	}
 	response, err := client.Do(request)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer response.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(response.Body, 32<<20))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if response.StatusCode >= 300 {
 		var answer struct {
@@ -100,12 +140,12 @@ func (c *Client) Do(ctx context.Context, method, path string, body, out any) err
 		if answer.Message == "" {
 			answer.Message = strings.TrimSpace(string(data))
 		}
-		return &Error{Status: response.StatusCode, Method: method, Path: path, Message: answer.Message}
+		return nil, &Error{Status: response.StatusCode, Method: method, Path: path, Message: answer.Message}
 	}
 	if out != nil && len(data) > 0 {
-		return json.Unmarshal(data, out)
+		return response.Header, json.Unmarshal(data, out)
 	}
-	return nil
+	return response.Header, nil
 }
 
 // list fetches every page of a list endpoint (per_page=100), up to max items.
@@ -397,8 +437,7 @@ func (c *Client) CreatePullRequest(ctx context.Context, title, body, head, base 
 	return pr, err
 }
 
-// Login is the account behind a user token or an App installation token's
-// bot, by login.
+// User reads an account by login.
 func (c *Client) User(ctx context.Context, login string) (User, error) {
 	var user User
 	err := c.Do(ctx, http.MethodGet, "/users/"+url.PathEscape(login), nil, &user)

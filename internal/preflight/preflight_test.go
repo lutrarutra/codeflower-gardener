@@ -43,7 +43,7 @@ func TestCheck(t *testing.T) {
 		ok    bool
 		want  string
 	}{
-		{"claude", nil, false, "ANTHROPIC_API_KEY, CLAUDE_CODE_OAUTH_TOKEN"},
+		{"claude", nil, true, "sign-in stored in the repository's project"},
 		{"claude", map[string]string{"ANTHROPIC_API_KEY": "good"}, true, "ANTHROPIC_API_KEY works"},
 		{"claude", map[string]string{"ANTHROPIC_API_KEY": "bad"}, false, "rejected by the provider (401)"},
 		{"claude", map[string]string{"ANTHROPIC_API_KEY": "flaky"}, true, "could not be verified"},
@@ -52,7 +52,7 @@ func TestCheck(t *testing.T) {
 		{"codex", map[string]string{"CODEX_API_KEY": "good"}, true, "CODEX_API_KEY works"},
 		{"codex", map[string]string{"OPENAI_API_KEY": "good", "CODEX_API_KEY": "bad"}, true, "OPENAI_API_KEY works"},
 		{"dsh", map[string]string{"DEEPSEEK_API_KEY": "bad"}, false, "rejected"},
-		{"opencode", map[string]string{"OPENAI_API_KEY": "good"}, false, "cannot sign in opencode"},
+		{"opencode", map[string]string{"OPENAI_API_KEY": "good"}, true, "sign-in stored in the repository's project"},
 	}
 	for _, c := range cases {
 		result := checker(server, c.env).Check(ctx, c.agent)
