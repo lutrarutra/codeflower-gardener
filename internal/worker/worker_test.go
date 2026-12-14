@@ -423,11 +423,14 @@ func TestAnOpenWindowHoldsTheChat(t *testing.T) {
 
 func TestStoppingKeepsTheRun(t *testing.T) {
 	w := newWorld(t)
-	w.agent("", `exec sleep 30`)
+	// Interrupt only once the agent sleeps: bash, /bin/sh on macOS, goes on
+	// with a script after an interrupt that reached it while it waited on a
+	// command that exited normally, so an earlier interrupt would be lost.
+	w.agent("", `touch "$TASK/attempts/$N/sleeping"; exec sleep 30`)
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
 		for range 200 {
-			if folders, _ := filepath.Glob(filepath.Join(w.project, "tasks", "*", "attempts", "1")); len(folders) > 0 {
+			if found, _ := filepath.Glob(filepath.Join(w.project, "tasks", "*", "attempts", "1", "sleeping")); len(found) > 0 {
 				break
 			}
 			time.Sleep(20 * time.Millisecond)
