@@ -27,6 +27,19 @@ var Credentials = map[string][]Credential{
 	"dsh":    {{"DEEPSEEK_API_KEY", "api_key"}},
 }
 
+// KeptOutsideSandbox is whether code flower keeps the agent's API key out of
+// the sandbox, adding it to the agent's requests itself (its key proxy: the
+// agents whose descriptors in codeflower-sandbox have a keyProxy upstream).
+// A subscription token and a sign-in are stored in the project, where the
+// agent can read them.
+func KeptOutsideSandbox(agent string) bool { return agent == "claude" || agent == "codex" }
+
+// Readable says, for a credential, whether the agent in the sandbox can read
+// it, and so a prompt injection that takes the agent over.
+func Readable(agent string, credential Credential) bool {
+	return credential.Kind == "oauth_token" || !KeptOutsideSandbox(agent)
+}
+
 // Variables are every credential variable, for passing them on.
 func Variables() []string {
 	var names []string
@@ -79,7 +92,7 @@ func (c *Checker) Choose(agent string) (Credential, string, bool) {
 func (c *Checker) Check(ctx context.Context, agent string) Result {
 	credential, value, found := c.Choose(agent)
 	if !found {
-		return Result{Agent: agent, OK: true, Message: "no API key is set, so it uses the sign-in stored in the repository's project (`codeflower-gardener login`)"}
+		return Result{Agent: agent, OK: true, Message: "no API key is set, so it uses the sign-in stored in the repository's project (`codeflower-gardener login`), which the agent can read"}
 	}
 	result := Result{Agent: agent, Variable: credential.Variable, OK: true}
 	if credential.Kind == "oauth_token" && !strings.HasPrefix(value, "sk-ant-oat") {

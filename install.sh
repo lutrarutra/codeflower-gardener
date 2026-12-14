@@ -26,6 +26,12 @@ printf '%s\n' \
   "gardener can direct the agents; review who that is, the repository's config and the" \
   "network settings, and review every pull request before you merge it." \
   "" \
+  "Text an agent reads (issues, comments, files, web pages) can contain instructions that" \
+  "take it over (prompt injection). Such an agent can read what its sandbox holds: a Claude" \
+  "subscription token, a sign-in made in the agent's own window, or a DeepSeek key. Claude" \
+  "Code's and Codex's API keys stay outside the sandbox. Prefer an API key with a spending" \
+  "limit; for a Claude subscription, a token from \`claude setup-token\` over a sign-in." \
+  "" \
   "You are responsible for your instructions, configuration, supervision, and review of" \
   "agent actions and results. Use of this software is at your own risk. To the extent" \
   "permitted by law, the software is provided as-is, without warranties, and its developers" \

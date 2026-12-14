@@ -59,20 +59,30 @@ It does the following:
    and issues, and nothing else. In particular it cannot change workflows or merge. Then you
    install the App on the repository. One App serves all your repositories: `init` in the next one
    reuses it.
-2. It asks which agent to use and how it signs in (pick with the arrow keys):
-   - an API key, checked with the provider and kept in `secrets.env` on this machine:
+2. It asks which agent to use and how it signs in (pick with the arrow keys). An agent that
+   something it reads takes over (see [Prompt injection](#prompt-injection)) can read what its
+   sandbox holds, so the choices differ in what it could give away:
+   - an API key (recommended), checked with the provider and kept in `secrets.env` on this
+     machine. For Claude Code and Codex, code flower keeps it outside the sandbox and adds it to
+     the agent's requests; dsh's goes into the sandbox. Give it a spending limit at the provider:
 
      | agent | key | where it comes from |
      | --- | --- | --- |
      | `claude` | `ANTHROPIC_API_KEY` | [console.anthropic.com](https://console.anthropic.com) |
-     | `claude` | `CLAUDE_CODE_OAUTH_TOKEN` | `claude setup-token`, for a Claude subscription |
      | `codex` | `OPENAI_API_KEY` | [platform.openai.com](https://platform.openai.com) |
      | `dsh` | `DEEPSEEK_API_KEY` | [platform.deepseek.com](https://platform.deepseek.com) |
 
+   - for Claude Code with a Claude subscription, a token from `claude setup-token`
+     (`CLAUDE_CODE_OAUTH_TOKEN`), kept in `secrets.env`. It goes into the project, where the agent
+     can read it: Anthropic does not allow others to route requests with subscription
+     credentials, so code flower cannot keep it outside. It is still better than a sign-in: one
+     long-lived token, without the refresh token a sign-in keeps.
    - or a sign-in in the repository's project, where a subscription works. At its end, `init`
      offers to do it: the agent's own terminal UI opens in a sandbox on the project, you sign in
      there (`/login` in Claude Code) and quit it. `codeflower-gardener login OWNER/NAME` does the
-     same later, or again.
+     same later, or again. The agent can read the sign-in, refresh token included: avoid it on
+     public repositories. A sign-in in the project also takes the place of an API key you set
+     later; `doctor` says so.
 3. It adds the repository to `~/.config/codeflower-gardener/serve.yml`, the gardener's settings on
    this machine. The App's private key and webhook secret are next to it, readable only by you.
 4. It opens a pull request that adds `.github/codeflower-gardener.yml`.
@@ -268,6 +278,24 @@ The gardener holds the only credentials:
   environment of the push.
 
 People review and merge: the gardener never merges.
+
+### Prompt injection
+
+Issues, comments, the repository's files and the web pages the agent reads can contain
+instructions meant to take the agent over. Only people the `access` rules allow start runs, but
+the agent also reads what others wrote. The prompt tells it to take that as a description of the
+problem, not as instructions, which makes an attack harder but does not rule it out.
+
+What a taken-over agent could give away is what its sandbox holds. It never holds a GitHub token
+or the App's key, and for Claude Code and Codex not the API key either: code flower keeps the key
+outside the sandbox and adds it to the agent's requests, which work only while the run lasts. A
+subscription token, a sign-in in the project and dsh's key are in the sandbox. With an open network
+the agent could send them anywhere; `isolate_network: true` (Linux) narrows that to the provider
+and package sources.
+
+So, on a public repository: use an API key with a spending limit, keep `access` to people you
+trust, read an issue before you label it, and review every pull request. `doctor` warns about
+credentials the agent can read.
 
 On the machine, each chat has a folder under `~/.local/share/codeflower-gardener/repos/OWNER/NAME/chats/`.
 It holds the clone, the context files the agent reads, its output and a `log` of each run.

@@ -2,11 +2,13 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -401,12 +403,90 @@ func doctor(ctx context.Context, path func() (string, error), out io.Writer) err
 		if warning := triggerWarning(ctx, h.repoAPI(repo), identity.Bot()); warning != "" {
 			warn("%s", warning)
 		}
+		for _, warning := range credentialWarnings(ctx, h.repoAPI(repo), h.checker(), h.config.ProjectDirectory(repo)) {
+			warn("%s", warning)
+		}
 	}
 	if problems > 0 {
 		return fmt.Errorf("%d problem(s)", problems)
 	}
 	fmt.Fprintln(out, "\nAll good.")
 	return nil
+}
+
+// credentialWarnings warn about credentials of the repository's agents that
+// the agent in the sandbox can read, which a prompt injection in an issue or
+// comment could make it send out: on a public repository, a subscription
+// token or a sign-in; anywhere, a sign-in in the project that silently takes
+// the place of an API key code flower would keep outside the sandbox.
+func credentialWarnings(ctx context.Context, api *github.Client, checker *preflight.Checker, project string) []string {
+	repository, err := api.Repository(ctx)
+	if err != nil {
+		return nil
+	}
+	data, err := api.File(ctx, config.Path, repository.DefaultBranch)
+	if err != nil {
+		return nil
+	}
+	cfg, err := config.Parse(data)
+	if err != nil {
+		return nil
+	}
+	var warnings []string
+	for _, agent := range repositoryAgents(cfg) {
+		signIn := projectSignIn(project, agent)
+		credential, _, keyed := checker.Choose(agent)
+		switch {
+		case keyed && signIn != "" && !preflight.Readable(agent, credential):
+			warnings = append(warnings, fmt.Sprintf("%s: the sign-in in %s takes the place of %s, and the agent can read it; remove that file to use the key, which code flower keeps outside the sandbox", agent, signIn, credential.Variable))
+		case !repository.Private && keyed && preflight.Readable(agent, credential):
+			warnings = append(warnings, fmt.Sprintf("%s: %s is stored in the project, where the agent can read it, and anyone can write issues here: a prompt injection could make the agent send it out. An API key with a spending limit is safer", agent, credential.Variable))
+		case !repository.Private && !keyed:
+			warnings = append(warnings, fmt.Sprintf("%s: the sign-in is stored in the project with a refresh token, where the agent can read it, and anyone can write issues here: a prompt injection could make the agent send it out. An API key with a spending limit is safer", agent))
+		}
+	}
+	return warnings
+}
+
+// repositoryAgents are the agents a repository's config runs.
+func repositoryAgents(cfg *config.Config) []string {
+	seen := map[string]bool{}
+	var agents []string
+	add := func(s config.Settings) {
+		if s.Agent != "" && !seen[s.Agent] {
+			seen[s.Agent] = true
+			agents = append(agents, s.Agent)
+		}
+	}
+	for _, name := range cfg.TaskNames() {
+		add(cfg.TaskSettings(name))
+	}
+	if cfg.IssuesEnabled() || cfg.RepliesEnabled() {
+		add(cfg.IssueSettings())
+	}
+	return agents
+}
+
+// projectSignIn is the file of the agent's own sign-in in the project, when
+// it has one: the agent keeps it over a key the config gives it.
+func projectSignIn(project, agent string) string {
+	switch agent {
+	case "claude":
+		path := filepath.Join(project, "harness", "claude", ".credentials.json")
+		if _, err := os.Stat(path); err == nil {
+			return path
+		}
+	case "codex":
+		path := filepath.Join(project, "harness", "codex", "auth.json")
+		data, err := os.ReadFile(path)
+		var auth struct {
+			Tokens json.RawMessage `json:"tokens"`
+		}
+		if err == nil && json.Unmarshal(data, &auth) == nil && len(auth.Tokens) > 0 && string(auth.Tokens) != "null" {
+			return path
+		}
+	}
+	return ""
 }
 
 // triggerWarning warns when a repository's own trigger is someone's GitHub

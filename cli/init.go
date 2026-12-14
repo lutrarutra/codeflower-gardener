@@ -339,13 +339,21 @@ func askCredential(ctx context.Context, agent string, host *hostconfig.Config, p
 			return false, nil
 		}
 	}
-	options := []option{{Key: "k", Label: "API key (" + credentials[0].Variable + ")", Detail: "from " + keySources[agent] + "; kept in secrets.env on this machine"}}
+	// Where each credential ends up, since an agent that a prompt injection
+	// takes over can read what is in its sandbox.
+	keyDetail := "from " + keySources[agent] + "; in secrets.env, and in the sandbox, where the agent can read it"
+	if preflight.KeptOutsideSandbox(agent) {
+		keyDetail = "recommended: from " + keySources[agent] + ", with a spending limit; code flower keeps it outside the sandbox"
+	}
+	options := []option{{Key: "k", Label: "API key (" + credentials[0].Variable + ")", Detail: keyDetail}}
 	keys := []preflight.Credential{credentials[0]}
 	if agent == "claude" {
-		options = append(options, option{Key: "t", Label: "Subscription token (" + credentials[1].Variable + ")", Detail: "from `claude setup-token`; kept in secrets.env"})
+		options = append(options, option{Key: "t", Label: "Subscription token (" + credentials[1].Variable + ")",
+			Detail: "from `claude setup-token`; stored in the project, where the agent can read it"})
 		keys = append(keys, credentials[1])
 	}
-	options = append(options, option{Key: "s", Label: "Sign-in in the repository's project", Detail: "in " + agent + "'s terminal UI; a subscription works"})
+	options = append(options, option{Key: "s", Label: "Sign-in in the repository's project",
+		Detail: "in " + agent + "'s terminal UI; stored in the project with a refresh token: avoid on public repositories"})
 	n, err := p.choose("How does "+agent+" sign in?", options, 0)
 	if err != nil {
 		return false, err
