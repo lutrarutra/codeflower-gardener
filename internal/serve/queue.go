@@ -134,6 +134,9 @@ type Snapshot struct {
 	Running []string `json:"running"`
 	Waiting []string `json:"waiting"`
 	Next    []string `json:"next"`
+	// PublicURL is the address serve runs with (serve.yml's, or
+	// --public-url's), so that doctor checks the webhook against it.
+	PublicURL string `json:"public_url,omitempty"`
 }
 
 // Snapshot lists the chats running, waiting, and with a run after the one

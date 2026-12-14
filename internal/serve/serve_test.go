@@ -185,6 +185,22 @@ func TestDispatchOverTheControlSocket(t *testing.T) {
 	}
 }
 
+func TestStatusSaysTheAddressServeRunsWith(t *testing.T) {
+	s, _, _ := newServer(t)
+	s.Config.PublicURL = "https://quick.trycloudflare.com"
+	server := httptest.NewServer(s.ControlHandler())
+	defer server.Close()
+	response, err := http.Get(server.URL + "/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	var snapshot Snapshot
+	if err := json.NewDecoder(response.Body).Decode(&snapshot); err != nil || snapshot.PublicURL != s.Config.PublicURL {
+		t.Fatalf("%+v, %v", snapshot, err)
+	}
+}
+
 func TestScheduleTicks(t *testing.T) {
 	s, rec, gh := newServer(t)
 	// First start: only the current minute, which is the task's.

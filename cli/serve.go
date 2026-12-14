@@ -319,13 +319,22 @@ func doctor(ctx context.Context, path func() (string, error), out io.Writer) err
 	if _, err := hostconfig.ReadSecret(h.config.SecretFile()); err != nil {
 		bad("the webhook's secret: %v", err)
 	}
+	// A running serve may have been given another address (--public-url,
+	// e.g. a quick tunnel's): the webhook should point at that one.
+	snapshot, serveErr := serve.Dial(h.config).Status(ctx)
+	publicURL, source := h.config.PublicURL, "serve.yml's public_url"
+	if serveErr == nil && snapshot.PublicURL != "" {
+		publicURL, source = snapshot.PublicURL, "the address serve runs with"
+	}
 	if hook, err := h.app.Hook(ctx); err != nil {
 		bad("the App's webhook: %v", err)
 	} else {
-		want := strings.TrimSuffix(h.config.PublicURL, "/") + "/webhook"
+		want := strings.TrimSuffix(publicURL, "/") + "/webhook"
 		switch {
-		case h.config.PublicURL == "":
+		case publicURL == "":
 			warn("serve.yml has no public_url: pass serve --public-url, or GitHub cannot reach the gardener")
+		case hook.URL != want && serveErr == nil:
+			bad("the App's webhook points at %s, not %s (%s): restart serve", hook.URL, want, source)
 		case hook.URL != want:
 			warn("the App's webhook points at %s, not %s: serve fixes this when it starts", hook.URL, want)
 		default:
@@ -353,7 +362,7 @@ func doctor(ctx context.Context, path func() (string, error), out io.Writer) err
 	} else {
 		ok("engine %s", h.config.EngineName())
 	}
-	if snapshot, err := serve.Dial(h.config).Status(ctx); err == nil {
+	if serveErr == nil {
 		ok("serve is running: %d run(s) going on, %d waiting", len(snapshot.Running), len(snapshot.Waiting))
 	} else {
 		warn("serve is not running")
