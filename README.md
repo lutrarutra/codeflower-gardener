@@ -58,9 +58,9 @@ It does the following:
      | `dsh` | `DEEPSEEK_API_KEY` | [platform.deepseek.com](https://platform.deepseek.com) |
 
    - or a sign-in in the repository's project, where a subscription works. At its end, `init`
-     offers to do it: it starts a sandbox and prints its link, you sign in to the agent on that
-     page, then stop it with Ctrl-C. `codeflower-gardener login OWNER/NAME` does the same later,
-     or again.
+     offers to do it: the agent's own terminal UI opens in a sandbox on the project, you sign in
+     there (`/login` in Claude Code) and quit it. `codeflower-gardener login OWNER/NAME` does the
+     same later, or again.
 3. It adds the repository to `~/.config/codeflower-gardener/serve.yml`, the gardener's settings on
    this machine. The App's private key and webhook secret are next to it, readable only by you.
 4. It opens a pull request that adds `.github/codeflower-gardener.yml`.

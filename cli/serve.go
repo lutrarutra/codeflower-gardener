@@ -210,13 +210,14 @@ func statusCommand(path func() (string, error)) *cobra.Command {
 }
 
 func loginCommand(path func() (string, error)) *cobra.Command {
-	return &cobra.Command{
+	var agent string
+	command := &cobra.Command{
 		Use:   "login OWNER/NAME",
-		Short: "Sign the agents in for a repository's runs (in its code flower project)",
-		Long: `Start a code flower sandbox on the repository's project and print its link: open
-it, sign in to the agents the repository uses (a subscription works, not only an
-API key), then stop it with Ctrl-C. The gardener's runs of that repository use
-these sign-ins whenever secrets.env has no API key for the agent.`,
+		Short: "Sign an agent in for a repository's runs (in its code flower project)",
+		Long: `Open the agent's own terminal UI here, in a sandbox on the repository's
+project: sign in there (a subscription works, not only an API key), then quit
+it, and the sandbox ends. The gardener's runs of that repository use this
+sign-in whenever secrets.env has no API key for the agent.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(command *cobra.Command, args []string) error {
 			file, err := path()
@@ -231,31 +232,56 @@ these sign-ins whenever secrets.env has no API key for the agent.`,
 			if !config.Serves(repo) {
 				return fmt.Errorf("%s is not in %s's repos", repo, config.Path())
 			}
-			return signInSandbox(command.Context(), config, repo, command.ErrOrStderr())
+			if agent == "" {
+				p := newPrompter(command.InOrStdin(), command.OutOrStdout())
+				n, err := p.choose("Which agent?", agentOptions(), 0)
+				if err != nil {
+					return err
+				}
+				agent = knownAgents()[n]
+			}
+			return signInAgent(command.Context(), config, repo, agent, command.ErrOrStderr())
 		},
 	}
+	command.Flags().StringVar(&agent, "agent", "", "the agent to sign in: "+strings.Join(knownAgents(), ", ")+" (asked if left out)")
+	return command
 }
 
-// signInSandbox starts a code flower sandbox on repo's project for the user to sign
-// the agents in on its page, until Ctrl-C. Used by login and by init.
-func signInSandbox(ctx context.Context, config *hostconfig.Config, repo string, out io.Writer) error {
+// signInAgent opens agent's own terminal UI in this terminal, in a sandbox on
+// repo's project (codeflower tui), for the user to sign in; the sign-in stays
+// in the project and the sandbox ends with the terminal UI. Used by login and
+// by init.
+func signInAgent(ctx context.Context, config *hostconfig.Config, repo, agent string, out io.Writer) error {
+	if !contains(knownAgents(), agent) {
+		return fmt.Errorf("agent %q: choose one of %s", agent, strings.Join(knownAgents(), ", "))
+	}
 	project := config.ProjectDirectory(config.Canonical(repo))
 	if err := os.MkdirAll(project, 0o700); err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "Starting a sandbox on project %s. Open the link it prints, sign in, then press Ctrl-C.\n\n", project)
-	sandbox := exec.CommandContext(ctx, config.CodeflowerCommand(), "sandbox", "--engine", config.EngineName(), "--state", project)
-	sandbox.Stdin, sandbox.Stdout, sandbox.Stderr = os.Stdin, os.Stdout, os.Stderr
-	sandbox.Cancel = func() error { return sandbox.Process.Signal(os.Interrupt) }
-	sandbox.WaitDelay = 30 * time.Second
-	err := sandbox.Run()
+	fmt.Fprintf(out, "Opening %s's terminal UI in a sandbox on project %s.\n", agent, project)
+	hint := signInHints[agent]
+	if hint == "" {
+		hint = "it asks on its first start"
+	}
+	fmt.Fprintf(out, "Sign in there (%s), then quit it (/exit, or Ctrl+C there).\n\n", hint)
+	tui := exec.CommandContext(ctx, config.CodeflowerCommand(), "tui", "--engine", config.EngineName(), "--state", project, "--agent", agent)
+	tui.Stdin, tui.Stdout, tui.Stderr = os.Stdin, os.Stdout, os.Stderr
+	tui.Cancel = func() error { return tui.Process.Signal(os.Interrupt) }
+	tui.WaitDelay = 30 * time.Second
+	err := tui.Run()
 	if ctx.Err() != nil {
-		return nil // stopped with Ctrl-C, as asked
+		return nil // stopped with Ctrl-C
 	}
 	if err != nil {
-		return fmt.Errorf("the sandbox for signing in: %w", err)
+		return fmt.Errorf("%s's terminal UI: %w", agent, err)
 	}
 	return nil
+}
+
+// signInHints say how each agent's terminal UI signs in.
+var signInHints = map[string]string{
+	"claude": "type /login and choose your subscription or a key",
 }
 
 func doctorCommand(path func() (string, error)) *cobra.Command {

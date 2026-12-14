@@ -41,8 +41,8 @@ func initCommand(path func() (string, error)) *cobra.Command {
      that it is installed on the repository;
   3. ask for the agent and how it signs in: an API key (checked, then kept in
      secrets.env next to serve.yml) or a sign-in in the repository's code
-     flower project, which it offers to do at the end (or later with
-     codeflower-gardener login);
+     flower project, which it offers to do at the end in the agent's own
+     terminal UI (or later with codeflower-gardener login);
   4. add the repository to serve.yml;
   5. write .github/codeflower-gardener.yml on a branch and open a pull request
      with it.
@@ -76,6 +76,18 @@ var agentDetails = map[string]string{
 	"dsh":    "DeepSeek's dsh",
 }
 
+// knownAgents are config.Agents, for code where config names serve.yml.
+func knownAgents() []string { return config.Agents }
+
+// agentOptions are the agents, for a menu.
+func agentOptions() []option {
+	var options []option
+	for _, agent := range config.Agents {
+		options = append(options, option{Key: agent, Label: agent, Detail: agentDetails[agent]})
+	}
+	return options
+}
+
 func runInit(ctx context.Context, o initOptions, path func() (string, error), stdin io.Reader, out io.Writer) error {
 	p := newPrompter(stdin, out)
 	ask := p.ask
@@ -93,11 +105,7 @@ func runInit(ctx context.Context, o initOptions, path func() (string, error), st
 	fmt.Fprintf(out, "Setting up codeflower-gardener for %s.\n\n", o.repo)
 
 	if o.agent == "" {
-		var options []option
-		for _, agent := range config.Agents {
-			options = append(options, option{Key: agent, Label: agent, Detail: agentDetails[agent]})
-		}
-		n, err := p.choose("Which agent?", options, 0)
+		n, err := p.choose("Which agent?", agentOptions(), 0)
 		if err != nil {
 			return err
 		}
@@ -227,11 +235,11 @@ func finishInit(ctx context.Context, p *prompter, host *hostconfig.Config, o ini
 	if signIn && host != nil {
 		fmt.Fprintln(out)
 		n, err := p.choose(o.agent+" uses a sign-in in the repository's project. Sign in now?", []option{
-			{Key: "y", Label: "Sign in now", Detail: "starts a sandbox: sign in on its page, then press Ctrl-C here"},
+			{Key: "y", Label: "Sign in now", Detail: "in " + o.agent + "'s own terminal UI, here"},
 			{Key: "n", Label: "Later", Detail: "with codeflower-gardener login " + o.repo},
 		}, 0)
 		if err == nil && n == 0 {
-			if err := signInSandbox(ctx, host, o.repo, out); err != nil {
+			if err := signInAgent(ctx, host, o.repo, o.agent, out); err != nil {
 				return fmt.Errorf("%w; try again with codeflower-gardener login %s", err, o.repo)
 			}
 			fmt.Fprintf(out, "\nIf the sign-in did not work, codeflower-gardener login %s tries again.\n", o.repo)
@@ -337,7 +345,7 @@ func askCredential(ctx context.Context, agent string, host *hostconfig.Config, p
 		options = append(options, option{Key: "t", Label: "Subscription token (" + credentials[1].Variable + ")", Detail: "from `claude setup-token`; kept in secrets.env"})
 		keys = append(keys, credentials[1])
 	}
-	options = append(options, option{Key: "s", Label: "Sign-in in the repository's project", Detail: "on a sandbox's page; a subscription works"})
+	options = append(options, option{Key: "s", Label: "Sign-in in the repository's project", Detail: "in " + agent + "'s terminal UI; a subscription works"})
 	n, err := p.choose("How does "+agent+" sign in?", options, 0)
 	if err != nil {
 		return false, err
