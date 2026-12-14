@@ -1,12 +1,10 @@
 package cli
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,7 +13,6 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
-	"golang.org/x/term"
 
 	"github.com/lutrarutra/codeflower-gardener/internal/appauth"
 	"github.com/lutrarutra/codeflower-gardener/internal/config"
@@ -44,7 +41,8 @@ func initCommand(path func() (string, error)) *cobra.Command {
      that it is installed on the repository;
   3. ask for the agent and how it signs in: an API key (checked, then kept in
      secrets.env next to serve.yml) or a sign-in in the repository's code
-     flower project (codeflower-gardener login);
+     flower project, which it offers to do at the end (or later with
+     codeflower-gardener login);
   4. add the repository to serve.yml;
   5. write .github/codeflower-gardener.yml on a branch and open a pull request
      with it.
@@ -71,20 +69,16 @@ nothing else.`,
 	return command
 }
 
+// agentDetails describe the agents in init's menu.
+var agentDetails = map[string]string{
+	"claude": "Claude Code (Anthropic)",
+	"codex":  "Codex (OpenAI)",
+	"dsh":    "DeepSeek's dsh",
+}
+
 func runInit(ctx context.Context, o initOptions, path func() (string, error), stdin io.Reader, out io.Writer) error {
-	reader := bufio.NewReader(stdin)
-	ask := func(question, fallback string) string {
-		fmt.Fprintf(out, "%s", question)
-		if fallback != "" {
-			fmt.Fprintf(out, " [%s]", fallback)
-		}
-		fmt.Fprint(out, ": ")
-		line, _ := reader.ReadString('\n')
-		if line = strings.TrimSpace(line); line == "" {
-			return fallback
-		}
-		return line
-	}
+	p := newPrompter(stdin, out)
+	ask := p.ask
 	top, err := gitOutput(".", "rev-parse", "--show-toplevel")
 	if err != nil {
 		return fmt.Errorf("run init inside the repository's git checkout: %w", err)
@@ -99,13 +93,22 @@ func runInit(ctx context.Context, o initOptions, path func() (string, error), st
 	fmt.Fprintf(out, "Setting up codeflower-gardener for %s.\n\n", o.repo)
 
 	if o.agent == "" {
-		o.agent = ask("Agent ("+strings.Join(config.Agents, ", ")+")", "claude")
+		var options []option
+		for _, agent := range config.Agents {
+			options = append(options, option{Key: agent, Label: agent, Detail: agentDetails[agent]})
+		}
+		n, err := p.choose("Which agent?", options, 0)
+		if err != nil {
+			return err
+		}
+		o.agent = config.Agents[n]
 	}
 	if !contains(config.Agents, o.agent) {
 		return fmt.Errorf("agent %q: choose one of %s", o.agent, strings.Join(config.Agents, ", "))
 	}
 	data := setup.FileData{Agent: o.agent, Trigger: config.DefaultTrigger, Label: config.DefaultLabel}
 	var signIn bool
+	var host *hostconfig.Config
 
 	if !o.filesOnly {
 		if _, err := exec.LookPath("gh"); err != nil {
@@ -115,7 +118,7 @@ func runInit(ctx context.Context, o initOptions, path func() (string, error), st
 		if err != nil {
 			return err
 		}
-		host, err := loadOrNewHost(file)
+		host, err = loadOrNewHost(file)
 		if err != nil {
 			return err
 		}
@@ -130,8 +133,8 @@ func runInit(ctx context.Context, o initOptions, path func() (string, error), st
 			fmt.Fprintf(out, "%s. No inbound port is needed with a tunnel. See the README.\n", host.ListenAddress())
 			o.publicURL = ask("Public address (https://…)", "")
 		}
-		if u, err := url.Parse(o.publicURL); err != nil || u.Scheme != "https" || u.Host == "" {
-			return fmt.Errorf("%q is not an https:// address", o.publicURL)
+		if err := hostconfig.CheckPublicURL(o.publicURL); err != nil {
+			return err
 		}
 		host.PublicURL = strings.TrimSuffix(o.publicURL, "/")
 		hookURL := host.PublicURL + "/webhook"
@@ -162,7 +165,7 @@ func runInit(ctx context.Context, o initOptions, path func() (string, error), st
 		}
 
 		// 3. The agent's sign-in.
-		signIn, err = askCredential(ctx, o.agent, host, ask, reader, out)
+		signIn, err = askCredential(ctx, o.agent, host, p)
 		if err != nil {
 			return err
 		}
@@ -197,10 +200,9 @@ func runInit(ctx context.Context, o initOptions, path func() (string, error), st
 		written = append(written, path)
 		fmt.Fprintf(out, "Wrote %s.\n", path)
 	}
-	next := nextSteps(o.repo, signIn)
 	if o.filesOnly || o.noPR || len(written) == 0 {
-		fmt.Fprintf(out, "\nCommit %s to the default branch.%s", config.Path, next)
-		return nil
+		fmt.Fprintf(out, "\nCommit %s to the default branch.\n", config.Path)
+		return finishInit(ctx, p, host, o, signIn, out)
 	}
 	branch := "gardener/setup"
 	steps := [][]string{{"switch", "-c", branch}, append([]string{"add"}, written...), {"commit", "-m", "Set up codeflower-gardener"}, {"push", "-u", "origin", branch}}
@@ -214,13 +216,35 @@ func runInit(ctx context.Context, o initOptions, path func() (string, error), st
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "\nOpened %s: merge it.%s", prURL, next)
+	fmt.Fprintf(out, "\nOpened %s: merge it.\n", prURL)
+	return finishInit(ctx, p, host, o, signIn, out)
+}
+
+// finishInit offers the sign-in in the repository's project, when the agent
+// is to use one, and says what is left to do. It comes last, after the pull
+// request, because the sandbox for it runs until Ctrl-C.
+func finishInit(ctx context.Context, p *prompter, host *hostconfig.Config, o initOptions, signIn bool, out io.Writer) error {
+	if signIn && host != nil {
+		fmt.Fprintln(out)
+		n, err := p.choose(o.agent+" uses a sign-in in the repository's project. Sign in now?", []option{
+			{Key: "y", Label: "Sign in now", Detail: "starts a sandbox: sign in on its page, then press Ctrl-C here"},
+			{Key: "n", Label: "Later", Detail: "with codeflower-gardener login " + o.repo},
+		}, 0)
+		if err == nil && n == 0 {
+			if err := signInSandbox(ctx, host, o.repo, out); err != nil {
+				return fmt.Errorf("%w; try again with codeflower-gardener login %s", err, o.repo)
+			}
+			fmt.Fprintf(out, "\nIf the sign-in did not work, codeflower-gardener login %s tries again.\n", o.repo)
+			signIn = false
+		}
+	}
+	fmt.Fprint(out, nextSteps(o.repo, signIn))
 	return nil
 }
 
 func nextSteps(repo string, signIn bool) string {
 	var b strings.Builder
-	b.WriteString("\n\nThen, on this machine:\n")
+	b.WriteString("\nThen, on this machine:\n")
 	step := 1
 	if signIn {
 		fmt.Fprintf(&b, "  %d. codeflower-gardener login %s    (sign the agent in)\n", step, repo)
@@ -284,10 +308,18 @@ func chooseApp(ctx context.Context, o initOptions, host *hostconfig.Config, owne
 	return &appauth.App{ID: created.ID, Key: []byte(created.PEM), API: o.apiBase}, created.Slug, created.HTMLURL, nil
 }
 
-// askCredential asks how the agent signs in: an API key, checked with the
-// provider and kept in secrets.env, or the repository's project (true: the
-// user signs in with `codeflower-gardener login`).
-func askCredential(ctx context.Context, agent string, host *hostconfig.Config, ask func(string, string) string, reader *bufio.Reader, out io.Writer) (bool, error) {
+// keySources say where each agent's API key comes from.
+var keySources = map[string]string{
+	"claude": "console.anthropic.com",
+	"codex":  "platform.openai.com",
+	"dsh":    "platform.deepseek.com",
+}
+
+// askCredential asks how the agent signs in: an API key (or, for claude, a
+// subscription token), checked with the provider and kept in secrets.env, or
+// the repository's project (true: init offers that sign-in at its end, and
+// `codeflower-gardener login` does it later).
+func askCredential(ctx context.Context, agent string, host *hostconfig.Config, p *prompter) (bool, error) {
 	credentials := preflight.Credentials[agent]
 	secrets, err := hostconfig.ReadSecrets(host.SecretsFile())
 	if err != nil {
@@ -295,41 +327,32 @@ func askCredential(ctx context.Context, agent string, host *hostconfig.Config, a
 	}
 	for _, credential := range credentials {
 		if secrets[credential.Variable] != "" {
-			fmt.Fprintf(out, "%s has %s already.\n\n", host.SecretsFile(), credential.Variable)
+			fmt.Fprintf(p.out, "%s has %s already.\n\n", host.SecretsFile(), credential.Variable)
 			return false, nil
 		}
 	}
-	options := "an API key (k), or a sign-in in the repository's project, where a subscription works (s)"
+	options := []option{{Key: "k", Label: "API key (" + credentials[0].Variable + ")", Detail: "from " + keySources[agent] + "; kept in secrets.env on this machine"}}
+	keys := []preflight.Credential{credentials[0]}
 	if agent == "claude" {
-		options = "an API key (k), a token from `claude setup-token` (t), or a sign-in in the repository's project (s)"
+		options = append(options, option{Key: "t", Label: "Subscription token (" + credentials[1].Variable + ")", Detail: "from `claude setup-token`; kept in secrets.env"})
+		keys = append(keys, credentials[1])
 	}
-	answer := strings.ToLower(ask(agent+" signs in with "+options, "k"))
-	if strings.HasPrefix(answer, "s") {
-		fmt.Fprintln(out)
+	options = append(options, option{Key: "s", Label: "Sign-in in the repository's project", Detail: "on a sandbox's page; a subscription works"})
+	n, err := p.choose("How does "+agent+" sign in?", options, 0)
+	if err != nil {
+		return false, err
+	}
+	if n == len(keys) {
+		fmt.Fprintln(p.out)
 		return true, nil
 	}
-	choice := credentials[0]
-	if strings.HasPrefix(answer, "t") && len(credentials) > 1 {
-		choice = credentials[1]
-	}
+	choice := keys[n]
 	value := os.Getenv(choice.Variable)
 	if value != "" {
-		fmt.Fprintf(out, "Using %s from the environment.\n", choice.Variable)
-	} else {
-		fmt.Fprintf(out, "%s (hidden): ", choice.Variable)
-		if term.IsTerminal(int(os.Stdin.Fd())) {
-			data, err := term.ReadPassword(int(os.Stdin.Fd()))
-			fmt.Fprintln(out)
-			if err != nil {
-				return false, err
-			}
-			value = string(data)
-		} else {
-			line, _ := reader.ReadString('\n')
-			value = line
-		}
+		fmt.Fprintf(p.out, "Using %s from the environment.\n", choice.Variable)
+	} else if value, err = p.secret(choice.Variable); err != nil {
+		return false, err
 	}
-	value = strings.TrimSpace(value)
 	if value == "" {
 		return false, fmt.Errorf("no %s given", choice.Variable)
 	}
@@ -340,14 +363,14 @@ func askCredential(ctx context.Context, agent string, host *hostconfig.Config, a
 		return ""
 	}}
 	result := checker.Check(ctx, agent)
-	fmt.Fprintf(out, "%s: %s.\n", agent, result.Message)
+	fmt.Fprintf(p.out, "%s: %s.\n", agent, result.Message)
 	if !result.OK {
 		return false, errors.New(result.Message)
 	}
 	if err := hostconfig.SetSecret(host.SecretsFile(), choice.Variable, value); err != nil {
 		return false, err
 	}
-	fmt.Fprintf(out, "Saved %s in %s.\n\n", choice.Variable, host.SecretsFile())
+	fmt.Fprintf(p.out, "Saved %s in %s.\n\n", choice.Variable, host.SecretsFile())
 	return false, nil
 }
 

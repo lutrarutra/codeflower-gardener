@@ -47,7 +47,7 @@ It does the following:
    and issues, and nothing else. In particular it cannot change workflows or merge. Then you
    install the App on the repository. One App serves all your repositories: `init` in the next one
    reuses it.
-2. It asks which agent to use and how it signs in:
+2. It asks which agent to use and how it signs in (pick with the arrow keys):
    - an API key, checked with the provider and kept in `secrets.env` on this machine:
 
      | agent | key | where it comes from |
@@ -57,9 +57,10 @@ It does the following:
      | `codex` | `OPENAI_API_KEY` | [platform.openai.com](https://platform.openai.com) |
      | `dsh` | `DEEPSEEK_API_KEY` | [platform.deepseek.com](https://platform.deepseek.com) |
 
-   - or a sign-in in the repository's project, which you do once with
-     `codeflower-gardener login OWNER/NAME`: it starts a sandbox and prints its link, you sign in to
-     the agent on that page (a subscription works), then stop it with Ctrl-C.
+   - or a sign-in in the repository's project, where a subscription works. At its end, `init`
+     offers to do it: it starts a sandbox and prints its link, you sign in to the agent on that
+     page, then stop it with Ctrl-C. `codeflower-gardener login OWNER/NAME` does the same later,
+     or again.
 3. It adds the repository to `~/.config/codeflower-gardener/serve.yml`, the gardener's settings on
    this machine. The App's private key and webhook secret are next to it, readable only by you.
 4. It opens a pull request that adds `.github/codeflower-gardener.yml`.

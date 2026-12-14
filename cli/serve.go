@@ -231,22 +231,31 @@ these sign-ins whenever secrets.env has no API key for the agent.`,
 			if !config.Serves(repo) {
 				return fmt.Errorf("%s is not in %s's repos", repo, config.Path())
 			}
-			project := config.ProjectDirectory(config.Canonical(repo))
-			if err := os.MkdirAll(project, 0o700); err != nil {
-				return err
-			}
-			fmt.Fprintf(command.ErrOrStderr(), "Starting a sandbox on project %s. Open the link it prints, sign in, then press Ctrl-C.\n\n", project)
-			sandbox := exec.CommandContext(command.Context(), config.CodeflowerCommand(), "sandbox", "--engine", config.EngineName(), "--state", project)
-			sandbox.Stdin, sandbox.Stdout, sandbox.Stderr = os.Stdin, os.Stdout, os.Stderr
-			sandbox.Cancel = func() error { return sandbox.Process.Signal(os.Interrupt) }
-			sandbox.WaitDelay = 30 * time.Second
-			err = sandbox.Run()
-			if command.Context().Err() != nil {
-				return nil // stopped with Ctrl-C, as asked
-			}
-			return err
+			return signInSandbox(command.Context(), config, repo, command.ErrOrStderr())
 		},
 	}
+}
+
+// signInSandbox starts a code flower sandbox on repo's project for the user to sign
+// the agents in on its page, until Ctrl-C. Used by login and by init.
+func signInSandbox(ctx context.Context, config *hostconfig.Config, repo string, out io.Writer) error {
+	project := config.ProjectDirectory(config.Canonical(repo))
+	if err := os.MkdirAll(project, 0o700); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "Starting a sandbox on project %s. Open the link it prints, sign in, then press Ctrl-C.\n\n", project)
+	sandbox := exec.CommandContext(ctx, config.CodeflowerCommand(), "sandbox", "--engine", config.EngineName(), "--state", project)
+	sandbox.Stdin, sandbox.Stdout, sandbox.Stderr = os.Stdin, os.Stdout, os.Stderr
+	sandbox.Cancel = func() error { return sandbox.Process.Signal(os.Interrupt) }
+	sandbox.WaitDelay = 30 * time.Second
+	err := sandbox.Run()
+	if ctx.Err() != nil {
+		return nil // stopped with Ctrl-C, as asked
+	}
+	if err != nil {
+		return fmt.Errorf("the sandbox for signing in: %w", err)
+	}
+	return nil
 }
 
 func doctorCommand(path func() (string, error)) *cobra.Command {

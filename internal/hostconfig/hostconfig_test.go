@@ -57,11 +57,13 @@ func TestValidate(t *testing.T) {
 	for text, want := range map[string]string{
 		"app: {id: 1, key: k, webhook_secret: s}\nrepos: [a/b]\nport: 1\n": "port",
 		"repos: [a/b]\n": "app.id",
-		"app: {id: 1, key: k, webhook_secret: s}\npublic_url: http://x\n": "https",
-		"app: {id: 1, key: k, webhook_secret: s}\nengine: slurm\n":        "docker or podman",
-		"app: {id: 1, key: k, webhook_secret: s}\nrepos: [a/b, A/B]\n":    "twice",
-		"app: {id: 1, key: k, webhook_secret: s}\nrepos: [nope]\n":        "OWNER/NAME",
-		"app: {id: 1, key: k, webhook_secret: s}\nlisten: 8787\n":         "HOST:PORT",
+		"app: {id: 1, key: k, webhook_secret: s}\npublic_url: http://x\n":                    "https",
+		"app: {id: 1, key: k, webhook_secret: s}\npublic_url: https://….trycloudflare.com\n": "not a host name",
+		"app: {id: 1, key: k, webhook_secret: s}\npublic_url: https://x.org/webhook\n":       "without a path",
+		"app: {id: 1, key: k, webhook_secret: s}\nengine: slurm\n":                           "docker or podman",
+		"app: {id: 1, key: k, webhook_secret: s}\nrepos: [a/b, A/B]\n":                       "twice",
+		"app: {id: 1, key: k, webhook_secret: s}\nrepos: [nope]\n":                           "OWNER/NAME",
+		"app: {id: 1, key: k, webhook_secret: s}\nlisten: 8787\n":                            "HOST:PORT",
 	} {
 		if _, err := Parse([]byte(text)); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%q: %v, want %q", text, err, want)
@@ -122,5 +124,18 @@ func TestSecrets(t *testing.T) {
 	WriteFile(secret, []byte("\n"))
 	if _, err := ReadSecret(secret); err == nil {
 		t.Fatal("an empty secret")
+	}
+}
+
+func TestCheckPublicURL(t *testing.T) {
+	for _, good := range []string{"https://gardener.example.org", "https://electron-regularly-amenities-auto.trycloudflare.com/", "https://10.0.0.1:8443", "https://[::1]"} {
+		if err := CheckPublicURL(good); err != nil {
+			t.Errorf("%s: %v", good, err)
+		}
+	}
+	for _, bad := range []string{"http://x.org", "https://", "https://….trycloudflare.com", "https://-x.org", "https://x.org/hook", "https://x.org?a=1", "https://u:p@x.org"} {
+		if err := CheckPublicURL(bad); err == nil {
+			t.Errorf("%s: accepted", bad)
+		}
 	}
 }

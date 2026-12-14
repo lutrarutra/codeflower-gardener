@@ -118,6 +118,28 @@ func Load(path string) (*Config, error) {
 }
 
 // Parse reads serve.yml's text, rejecting unknown keys.
+// hostnamePattern is a DNS name: letters, digits and inner hyphens in each
+// dot-separated label.
+var hostnamePattern = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$`)
+
+// CheckPublicURL reports whether address is an https:// address GitHub can
+// send webhooks to: a host name or an IP address, with no path, so that a
+// placeholder or a pasted typo fails here rather than on GitHub's page.
+func CheckPublicURL(address string) error {
+	u, err := url.Parse(address)
+	if err != nil || u.Scheme != "https" || u.Host == "" {
+		return fmt.Errorf("%q must be an https:// address", address)
+	}
+	host := u.Hostname()
+	if net.ParseIP(host) == nil && !hostnamePattern.MatchString(host) {
+		return fmt.Errorf("%q: %q is not a host name", address, host)
+	}
+	if strings.Trim(u.Path, "/") != "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+		return fmt.Errorf("%q must be only the address (https://HOST), without a path: the webhook is at /webhook under it", address)
+	}
+	return nil
+}
+
 func Parse(data []byte) (*Config, error) {
 	c := &Config{}
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
@@ -148,9 +170,8 @@ func (c *Config) Validate() error {
 		}
 	}
 	if c.PublicURL != "" {
-		u, err := url.Parse(c.PublicURL)
-		if err != nil || u.Scheme != "https" || u.Host == "" {
-			problems = append(problems, fmt.Sprintf("public_url %q must be an https:// address", c.PublicURL))
+		if err := CheckPublicURL(c.PublicURL); err != nil {
+			problems = append(problems, "public_url: "+err.Error())
 		}
 	}
 	if c.Engine != "" && c.Engine != "docker" && c.Engine != "podman" {
