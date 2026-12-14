@@ -71,9 +71,10 @@ nothing else.`,
 
 // agentDetails describe the agents in init's menu.
 var agentDetails = map[string]string{
-	"claude": "Claude Code (Anthropic)",
-	"codex":  "Codex (OpenAI)",
-	"dsh":    "DeepSeek's dsh",
+	"claude":   "Claude Code (Anthropic)",
+	"codex":    "Codex (OpenAI)",
+	"dsh":      "DeepSeek's dsh, or an OpenAI-compatible endpoint of your own",
+	"opencode": "OpenCode: OpenRouter, Anthropic, OpenAI, an endpoint of your own, …",
 }
 
 // knownAgents are config.Agents, for code where config names serve.yml.
@@ -323,12 +324,85 @@ var keySources = map[string]string{
 	"dsh":    "platform.deepseek.com",
 }
 
+// providerKeySources are where OpenCode's providers that code flower keeps
+// the keys of give them out.
+var providerKeySources = map[string]string{
+	"openrouter": "openrouter.ai/settings/keys",
+	"anthropic":  "console.anthropic.com",
+	"openai":     "platform.openai.com",
+	"deepseek":   "platform.deepseek.com",
+	"opencode":   "opencode.ai/auth (OpenCode Zen)",
+}
+
+// askEndpoint asks what the key of an agent without one provider is for:
+// dsh's DeepSeek or an endpoint of the user's own, OpenCode's provider or an
+// endpoint of the user's own, and sets host.Agents. signIn: OpenCode is to
+// use a sign-in in the project instead.
+func askEndpoint(agent string, host *hostconfig.Config, p *prompter) (signIn bool, err error) {
+	own := option{Key: "e", Label: "An OpenAI-compatible endpoint of your own",
+		Detail: "vLLM, Open WebUI, LiteLLM, …: its URL, such as https://llm.example.org/v1"}
+	var options []option
+	var providers []string
+	if agent == "dsh" {
+		options = []option{{Key: "d", Label: "DeepSeek", Detail: "an API key from " + keySources["dsh"]}}
+		providers = []string{""}
+	} else {
+		for _, provider := range []string{"openrouter", "anthropic", "openai", "deepseek", "opencode"} {
+			options = append(options, option{Key: provider, Label: provider, Detail: "an API key from " + providerKeySources[provider]})
+			providers = append(providers, provider)
+		}
+	}
+	options = append(options, own)
+	if agent == "opencode" {
+		options = append(options, option{Key: "s", Label: "Sign-in in the repository's project",
+			Detail: "in OpenCode's terminal UI; stored in the project, where the agent can read it: avoid on public repositories"})
+	}
+	n, err := p.choose("What is "+agent+"'s key for?", options, 0)
+	if err != nil {
+		return false, err
+	}
+	if host.Agents == nil {
+		host.Agents = map[string]hostconfig.Endpoint{}
+	}
+	switch {
+	case n < len(providers) && providers[n] == "":
+		delete(host.Agents, agent)
+	case n < len(providers):
+		host.Agents[agent] = hostconfig.Endpoint{Provider: providers[n]}
+	case n == len(providers):
+		endpoint := hostconfig.Endpoint{BaseURL: p.ask("Its URL", "")}
+		if models := p.ask("Its models, separated by commas (empty: those it lists)", ""); models != "" {
+			for _, model := range strings.Split(models, ",") {
+				endpoint.Models = append(endpoint.Models, strings.TrimSpace(model))
+			}
+		}
+		if err := hostconfig.CheckEndpoint(agent, endpoint); err != nil {
+			return false, err
+		}
+		host.Agents[agent] = endpoint
+	default:
+		delete(host.Agents, agent)
+		fmt.Fprintln(p.out)
+		return true, nil
+	}
+	fmt.Fprintln(p.out)
+	return false, nil
+}
+
 // askCredential asks how the agent signs in: an API key (or, for claude, a
 // subscription token), checked with the provider and kept in secrets.env, or
 // the repository's project (true: init offers that sign-in at its end, and
-// `codeflower-gardener login` does it later).
+// `codeflower-gardener login` does it later). For dsh and OpenCode it first
+// asks what the key is for (askEndpoint), which goes into serve.yml.
 func askCredential(ctx context.Context, agent string, host *hostconfig.Config, p *prompter) (bool, error) {
-	credentials := preflight.Credentials[agent]
+	if baseURL, provider := hostconfig.TakesEndpoint(agent); baseURL || provider {
+		if signIn, err := askEndpoint(agent, host, p); err != nil || signIn {
+			return signIn, err
+		}
+	}
+	endpoint := host.Agents[agent]
+	described := &preflight.Checker{AgentEndpoints: host.Agents}
+	credentials := described.Credentials(agent)
 	secrets, err := hostconfig.ReadSecrets(host.SecretsFile())
 	if err != nil {
 		return false, err
@@ -341,9 +415,16 @@ func askCredential(ctx context.Context, agent string, host *hostconfig.Config, p
 	}
 	// Where each credential ends up, since an agent that a prompt injection
 	// takes over can read what is in its sandbox.
-	keyDetail := "from " + keySources[agent] + "; in secrets.env, and in the sandbox, where the agent can read it"
-	if preflight.KeptOutsideSandbox(agent) {
-		keyDetail = "recommended: from " + keySources[agent] + ", with a spending limit; code flower keeps it outside the sandbox"
+	source := "from " + keySources[agent]
+	switch {
+	case endpoint.BaseURL != "":
+		source = "for " + endpoint.BaseURL
+	case endpoint.Provider != "":
+		source = "from " + providerKeySources[endpoint.Provider]
+	}
+	keyDetail := source + "; in secrets.env, and in the sandbox, where the agent can read it"
+	if described.KeptOutsideSandbox(agent) {
+		keyDetail = "recommended: " + source + ", with a spending limit; code flower keeps it outside the sandbox"
 	}
 	options := []option{{Key: "k", Label: "API key (" + credentials[0].Variable + ")", Detail: keyDetail}}
 	keys := []preflight.Credential{credentials[0]}
@@ -352,15 +433,19 @@ func askCredential(ctx context.Context, agent string, host *hostconfig.Config, p
 			Detail: "from `claude setup-token`; stored in the project, where the agent can read it"})
 		keys = append(keys, credentials[1])
 	}
-	options = append(options, option{Key: "s", Label: "Sign-in in the repository's project",
-		Detail: "in " + agent + "'s terminal UI; stored in the project with a refresh token: avoid on public repositories"})
+	signInLabel, signInDetail := "Sign-in in the repository's project",
+		"in "+agent+"'s terminal UI; stored in the project with a refresh token: avoid on public repositories"
+	if endpoint.BaseURL != "" {
+		signInLabel, signInDetail = "No key", "the endpoint takes none"
+	}
+	options = append(options, option{Key: "s", Label: signInLabel, Detail: signInDetail})
 	n, err := p.choose("How does "+agent+" sign in?", options, 0)
 	if err != nil {
 		return false, err
 	}
 	if n == len(keys) {
 		fmt.Fprintln(p.out)
-		return true, nil
+		return endpoint.BaseURL == "", nil
 	}
 	choice := keys[n]
 	value := os.Getenv(choice.Variable)
@@ -372,7 +457,7 @@ func askCredential(ctx context.Context, agent string, host *hostconfig.Config, p
 	if value == "" {
 		return false, fmt.Errorf("no %s given", choice.Variable)
 	}
-	checker := &preflight.Checker{Getenv: func(name string) string {
+	checker := &preflight.Checker{AgentEndpoints: host.Agents, Getenv: func(name string) string {
 		if name == choice.Variable {
 			return value
 		}

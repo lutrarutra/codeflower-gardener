@@ -20,14 +20,16 @@ App's webhooks and runs coding agents in the [code flower](https://docs.codeflow
 
 Every issue and every scheduled run is a chat in the repository's code flower project
 (`gardener-OWNER-NAME`). You can open it in VS Code or `codeflower client` to read along or take
-over. The agent is Claude Code, Codex or DeepSeek's dsh, with your API key or your subscription.
+over. The agent is Claude Code, Codex, DeepSeek's dsh or OpenCode, with your API key, your
+subscription, or a model on an OpenAI-compatible endpoint of your own.
 
 ## Set up
 
 You need:
 
 - a Linux machine (WSL works) or a Mac with Docker or Podman, which stays on;
-- [`codeflower`](https://docs.codeflower.app), the code flower app, on the `PATH`;
+- [`codeflower`](https://docs.codeflower.app), the code flower app, on the `PATH` (for OpenCode, or
+  for dsh on an endpoint of your own, a release that takes `provider` and `base_url` in its config);
 - the [GitHub CLI](https://cli.github.com) (`gh`), signed in as an admin of the repository;
 - an address GitHub can reach the machine at: see [Making it reachable](#making-it-reachable).
   No inbound port has to be opened.
@@ -63,14 +65,21 @@ It does the following:
    something it reads takes over (see [Prompt injection](#prompt-injection)) can read what its
    sandbox holds, so the choices differ in what it could give away:
    - an API key (recommended), checked with the provider and kept in `secrets.env` on this
-     machine. For Claude Code and Codex, code flower keeps it outside the sandbox and adds it to
-     the agent's requests; dsh's goes into the sandbox. Give it a spending limit at the provider:
+     machine. code flower keeps it outside the sandbox and adds it to the agent's requests. Give
+     it a spending limit at the provider:
 
      | agent | key | where it comes from |
      | --- | --- | --- |
      | `claude` | `ANTHROPIC_API_KEY` | [console.anthropic.com](https://console.anthropic.com) |
      | `codex` | `OPENAI_API_KEY` | [platform.openai.com](https://platform.openai.com) |
      | `dsh` | `DEEPSEEK_API_KEY` | [platform.deepseek.com](https://platform.deepseek.com) |
+     | `dsh` on an endpoint of your own | `DSH_ENDPOINT_API_KEY` | the endpoint (it may take none) |
+     | `opencode` | `OPENCODE_PROVIDER_API_KEY` | the provider you choose |
+
+     For dsh, `init` first asks whether the key is DeepSeek's or for an OpenAI-compatible endpoint
+     of your own (vLLM, Open WebUI, LiteLLM: its URL and, optionally, its models). For OpenCode it
+     asks for the provider: OpenRouter, Anthropic, OpenAI, DeepSeek, OpenCode Zen, or an endpoint
+     of your own. That goes into `serve.yml` (`agents:`, below).
 
    - for Claude Code with a Claude subscription, a token from `claude setup-token`
      (`CLAUDE_CODE_OAUTH_TOKEN`), kept in `secrets.env`. It goes into the project, where the agent
@@ -164,9 +173,17 @@ secrets: secrets.env                          # API keys; project sign-ins need 
 # projects_dir: ~/codeflower/projects         # the code flower projects
 repos:
   - OWNER/NAME
+agents:                                       # what a key in secrets.env is for, where it is not
+  opencode: {provider: openrouter}            # the agent's one provider
+  dsh:
+    base_url: https://llm.example.org/v1      # an OpenAI-compatible endpoint of your own
+    models: [qwen3-coder-30b]                 # optional: else those it lists
 ```
 
-Relative paths are relative to `serve.yml`'s folder.
+Relative paths are relative to `serve.yml`'s folder. The provider and endpoint are only here, and
+never in a repository's config, where a change could send the key to another server. Choose the
+model in the repository's config as OpenCode names it (`openrouter/qwen/qwen3-coder`, or
+`codeflower/<model>` on an endpoint of your own).
 
 ## Configure a repository
 
@@ -287,9 +304,10 @@ the agent also reads what others wrote. The prompt tells it to take that as a de
 problem, not as instructions, which makes an attack harder but does not rule it out.
 
 What a taken-over agent could give away is what its sandbox holds. It never holds a GitHub token
-or the App's key, and for Claude Code and Codex not the API key either: code flower keeps the key
-outside the sandbox and adds it to the agent's requests, which work only while the run lasts. A
-subscription token, a sign-in in the project and dsh's key are in the sandbox. With an open network
+or the App's key, and not the API key either: code flower keeps the key outside the sandbox and
+adds it to the agent's requests, which work only while the run lasts. A subscription token, a
+sign-in in the project and an OpenCode key for a provider other than those `init` offers are in
+the sandbox. With an open network
 the agent could send them anywhere; `isolate_network: true` (Linux) narrows that to the provider
 and package sources.
 

@@ -20,9 +20,9 @@ import (
 // Path is where the config lives in a repository.
 const Path = ".github/codeflower-gardener.yml"
 
-// Agents are the agents a run may use. OpenCode needs a provider for its key,
-// which the app cannot pass yet.
-var Agents = []string{"claude", "codex", "dsh"}
+// Agents are the agents a run may use. OpenCode's key is for the provider
+// serve.yml names (agents.opencode), else it uses the project's sign-in.
+var Agents = []string{"claude", "codex", "dsh", "opencode"}
 
 // Permissions are the repository roles access may require, lowest first.
 // Read is left out: on a public repository everyone has it.

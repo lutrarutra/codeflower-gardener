@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/lutrarutra/codeflower-gardener/internal/github"
+	"github.com/lutrarutra/codeflower-gardener/internal/hostconfig"
 	"github.com/lutrarutra/codeflower-gardener/internal/preflight"
 )
 
@@ -35,7 +36,10 @@ func repositoryServer(t *testing.T, private bool, agent string) *github.Client {
 }
 
 func checkerWith(variables map[string]string) *preflight.Checker {
-	return &preflight.Checker{Getenv: func(name string) string { return variables[name] }}
+	return &preflight.Checker{Getenv: func(name string) string { return variables[name] }, AgentEndpoints: map[string]hostconfig.Endpoint{
+		// A provider whose key code flower does not keep outside the sandbox.
+		"opencode": {Provider: "google"},
+	}}
 }
 
 func TestDoctorWarnsAboutCredentialsTheAgentCanRead(t *testing.T) {
@@ -48,9 +52,10 @@ func TestDoctorWarnsAboutCredentialsTheAgentCanRead(t *testing.T) {
 		want      string
 	}{
 		{"public, API key kept outside", false, "claude", map[string]string{"ANTHROPIC_API_KEY": "sk-ant-api03-x"}, false, ""},
-		{"public, setup token", false, "claude", map[string]string{"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-x"}, false, "CLAUDE_CODE_OAUTH_TOKEN is stored in the project"},
+		{"public, setup token", false, "claude", map[string]string{"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-x"}, false, "CLAUDE_CODE_OAUTH_TOKEN is in the sandbox"},
 		{"public, sign-in", false, "claude", nil, true, "the sign-in is stored in the project with a refresh token"},
-		{"public, dsh key", false, "dsh", map[string]string{"DEEPSEEK_API_KEY": "sk-x"}, false, "DEEPSEEK_API_KEY is stored in the project"},
+		{"public, dsh key kept outside", false, "dsh", map[string]string{"DEEPSEEK_API_KEY": "sk-x"}, false, ""},
+		{"public, OpenCode key for another provider", false, "opencode", map[string]string{"OPENCODE_PROVIDER_API_KEY": "x"}, false, "OPENCODE_PROVIDER_API_KEY is in the sandbox"},
 		{"private, sign-in", true, "claude", nil, true, ""},
 		{"private, setup token", true, "claude", map[string]string{"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-x"}, false, ""},
 		{"private, sign-in over a key", true, "claude", map[string]string{"ANTHROPIC_API_KEY": "sk-ant-api03-x"}, true, "takes the place of ANTHROPIC_API_KEY"},

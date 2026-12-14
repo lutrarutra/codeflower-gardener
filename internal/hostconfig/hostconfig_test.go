@@ -139,3 +139,24 @@ func TestCheckPublicURL(t *testing.T) {
 		}
 	}
 }
+
+func TestAgentEndpoints(t *testing.T) {
+	c, err := Parse([]byte(sample + "agents:\n  opencode: {provider: openrouter}\n  dsh: {base_url: http://llm.cluster:8000/v1, models: [qwen3-coder]}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Agents["opencode"].Provider != "openrouter" || c.Agents["dsh"].Models[0] != "qwen3-coder" {
+		t.Fatalf("%+v", c.Agents)
+	}
+	for entry, want := range map[string]string{
+		"claude: {provider: anthropic}":        "only dsh and opencode",
+		"dsh: {provider: deepseek}":            "dsh has one provider",
+		"dsh: {base_url: llm.cluster/v1}":      "not an http(s) URL",
+		"opencode: {}":                         "give provider or base_url",
+		"opencode: {provider: x, models: [a]}": "only with base_url",
+	} {
+		if _, err := Parse([]byte(sample + "agents:\n  " + entry + "\n")); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v, want %q", entry, err, want)
+		}
+	}
+}

@@ -90,3 +90,17 @@ func TestAllowlist(t *testing.T) {
 		t.Errorf("duplicates:\n%s", text)
 	}
 }
+
+func TestAppConfigFileGivesTheKeyVariableAndWhatItIsFor(t *testing.T) {
+	data, err := appConfigFile("dsh", appAgent{APIKeyEnv: "DSH_ENDPOINT_API_KEY", BaseURL: "http://llm.cluster:8000/v1", Models: []string{"qwen3-coder"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "# Written by codeflower-gardener for its runs.\nagents:\n    dsh:\n        api_key_env: DSH_ENDPOINT_API_KEY\n        base_url: http://llm.cluster:8000/v1\n        models:\n            - qwen3-coder\n"
+	if string(data) != want {
+		t.Fatalf("got\n%s", data)
+	}
+	if data, _ := appConfigFile("claude", appAgent{}); string(data) != "# Written by codeflower-gardener for its runs.\n" {
+		t.Fatalf("got\n%s", data)
+	}
+}

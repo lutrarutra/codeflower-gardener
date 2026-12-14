@@ -63,7 +63,9 @@ func (h *host) secret(name string) string {
 	return os.Getenv(name)
 }
 
-func (h *host) checker() *preflight.Checker { return &preflight.Checker{Getenv: h.secret} }
+func (h *host) checker() *preflight.Checker {
+	return &preflight.Checker{Getenv: h.secret, AgentEndpoints: h.config.Agents}
+}
 
 // repoAPI is a repository's client, as planning and the worker use it.
 func (h *host) repoAPI(repo string) *github.Client { return h.app.Repo(repo) }
@@ -114,7 +116,7 @@ back).`,
 				botID = user.ID
 			}
 			store := &chats.Store{Root: h.config.StateDirectory()}
-			runner := &agentrun.Runner{Codeflower: h.config.CodeflowerCommand(), Engine: h.config.EngineName(), Secrets: h.secret, CheckImage: h.config.CheckImage}
+			runner := &agentrun.Runner{Codeflower: h.config.CodeflowerCommand(), Engine: h.config.EngineName(), Secrets: h.secret, CheckImage: h.config.CheckImage, Endpoints: h.config.Agents}
 			out := command.ErrOrStderr()
 			w := &worker.Worker{
 				Store: store, Runner: runner,
@@ -283,7 +285,8 @@ func signInAgent(ctx context.Context, config *hostconfig.Config, repo, agent str
 
 // signInHints say how each agent's terminal UI signs in.
 var signInHints = map[string]string{
-	"claude": "type /login and choose your subscription or a key",
+	"claude":   "type /login and choose your subscription or a key",
+	"opencode": "type /connect and choose a provider",
 }
 
 func doctorCommand(path func() (string, error)) *cobra.Command {
@@ -437,10 +440,10 @@ func credentialWarnings(ctx context.Context, api *github.Client, checker *prefli
 		signIn := projectSignIn(project, agent)
 		credential, _, keyed := checker.Choose(agent)
 		switch {
-		case keyed && signIn != "" && !preflight.Readable(agent, credential):
+		case keyed && signIn != "" && !checker.Readable(agent, credential):
 			warnings = append(warnings, fmt.Sprintf("%s: the sign-in in %s takes the place of %s, and the agent can read it; remove that file to use the key, which code flower keeps outside the sandbox", agent, signIn, credential.Variable))
-		case !repository.Private && keyed && preflight.Readable(agent, credential):
-			warnings = append(warnings, fmt.Sprintf("%s: %s is stored in the project, where the agent can read it, and anyone can write issues here: a prompt injection could make the agent send it out. An API key with a spending limit is safer", agent, credential.Variable))
+		case !repository.Private && keyed && checker.Readable(agent, credential):
+			warnings = append(warnings, fmt.Sprintf("%s: %s is in the sandbox, where the agent can read it, and anyone can write issues here: a prompt injection could make the agent send it out. An API key with a spending limit is safer", agent, credential.Variable))
 		case !repository.Private && !keyed:
 			warnings = append(warnings, fmt.Sprintf("%s: the sign-in is stored in the project with a refresh token, where the agent can read it, and anyone can write issues here: a prompt injection could make the agent send it out. An API key with a spending limit is safer", agent))
 		}

@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/url"
 	"os"
@@ -46,10 +47,77 @@ type Config struct {
 	CheckImage string `yaml:"check_image,omitempty"`
 	// Repos are the repositories served, OWNER/NAME.
 	Repos []string `yaml:"repos"`
+	// Agents say what an agent's key in secrets.env is for, where it is not
+	// the agent's one provider: OpenCode's provider, or an endpoint of your
+	// own (base_url) for dsh or OpenCode. Here, and never in a repository's
+	// config, where a change could send the key to another server.
+	Agents map[string]Endpoint `yaml:"agents,omitempty"`
 
 	// path is the file the config was read from; relative paths in it are
 	// relative to its folder.
 	path string
+}
+
+// Endpoint is what an agent's key is for, as code flower's config takes it
+// (agents.<id>.provider, base_url and models).
+type Endpoint struct {
+	// Provider is one of OpenCode's providers (openrouter, anthropic, …), or
+	// a name of your own with BaseURL.
+	Provider string `yaml:"provider,omitempty"`
+	// BaseURL is an OpenAI-compatible endpoint, such as https://llm.example.org/v1.
+	BaseURL string `yaml:"base_url,omitempty"`
+	// Models are the endpoint's models to offer; else those it lists.
+	Models []string `yaml:"models,omitempty"`
+}
+
+// TakesEndpoint is whether an agent takes an endpoint of the user's own
+// (base_url), and a provider (provider), as code flower's agent
+// descriptors say.
+func TakesEndpoint(agent string) (baseURL, provider bool) {
+	return agent == "dsh" || agent == "opencode", agent == "opencode"
+}
+
+var providerPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
+
+// CheckEndpoint checks one agent's entry under agents.
+func CheckEndpoint(agent string, endpoint Endpoint) error {
+	if problems := checkEndpoint(agent, endpoint); len(problems) > 0 {
+		return errors.New(strings.Join(problems, "; "))
+	}
+	return nil
+}
+
+// checkEndpoint is CheckEndpoint's problems.
+func checkEndpoint(agent string, endpoint Endpoint) []string {
+	var problems []string
+	baseURL, provider := TakesEndpoint(agent)
+	where := "agents." + agent
+	if !baseURL && !provider {
+		return []string{fmt.Sprintf("%s: only dsh and opencode take a provider or endpoint", where)}
+	}
+	if endpoint.Provider != "" && !provider {
+		problems = append(problems, fmt.Sprintf("%s.provider: %s has one provider", where, agent))
+	} else if endpoint.Provider != "" && !providerPattern.MatchString(endpoint.Provider) {
+		problems = append(problems, fmt.Sprintf("%s.provider: %q is not a provider name", where, endpoint.Provider))
+	}
+	if endpoint.BaseURL != "" {
+		u, err := url.Parse(endpoint.BaseURL)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			problems = append(problems, fmt.Sprintf("%s.base_url: %q is not an http(s) URL such as https://llm.example.org/v1", where, endpoint.BaseURL))
+		}
+	}
+	if endpoint.Provider == "" && endpoint.BaseURL == "" {
+		problems = append(problems, fmt.Sprintf("%s: give provider or base_url", where))
+	}
+	if len(endpoint.Models) > 0 && endpoint.BaseURL == "" {
+		problems = append(problems, fmt.Sprintf("%s.models: only with base_url", where))
+	}
+	for _, model := range endpoint.Models {
+		if strings.TrimSpace(model) == "" || strings.ContainsAny(model, "\r\n") {
+			problems = append(problems, fmt.Sprintf("%s.models: %q is not a model name", where, model))
+		}
+	}
+	return problems
 }
 
 // App is the gardener's GitHub App.
@@ -189,6 +257,9 @@ func (c *Config) Validate() error {
 			problems = append(problems, fmt.Sprintf("repos: %s is listed twice", repo))
 		}
 		seen[strings.ToLower(repo)] = true
+	}
+	for _, agent := range slices.Sorted(maps.Keys(c.Agents)) {
+		problems = append(problems, checkEndpoint(agent, c.Agents[agent])...)
 	}
 	if len(problems) > 0 {
 		return errors.New(strings.Join(problems, "; "))

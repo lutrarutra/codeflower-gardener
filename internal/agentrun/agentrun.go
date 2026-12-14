@@ -21,8 +21,11 @@ import (
 	"syscall"
 	"time"
 
+	"go.yaml.in/yaml/v3"
+
 	"github.com/lutrarutra/codeflower-gardener/internal/chats"
 	"github.com/lutrarutra/codeflower-gardener/internal/config"
+	"github.com/lutrarutra/codeflower-gardener/internal/hostconfig"
 	"github.com/lutrarutra/codeflower-gardener/internal/preflight"
 	"github.com/lutrarutra/codeflower-gardener/internal/run"
 )
@@ -93,6 +96,9 @@ type Runner struct {
 	// CheckImage is the image checks run in; found on the machine when
 	// empty.
 	CheckImage string
+	// Endpoints are serve.yml's agents: what an agent's key is for, where it
+	// is not the agent's one provider.
+	Endpoints map[string]hostconfig.Endpoint
 	// RunCheck replaces running a check in a container (tests).
 	RunCheck func(ctx context.Context, directory, command string, out io.Writer) (string, error)
 	// WrapUp is how long a stopping gardener lets codeflower wrap a run up
@@ -239,13 +245,20 @@ func (x *Runner) Agent(ctx context.Context, a Attempt, resultDir string, log io.
 		}
 	}
 	settings := a.Run.Settings
-	appConfig := "# Written by codeflower-gardener for its runs.\n"
 	env := []string{"CODEFLOWER_CONFIG=" + configDir}
-	if credential, value, found := (&preflight.Checker{Getenv: x.secret}).Choose(settings.Agent); found {
-		appConfig += fmt.Sprintf("agents:\n  %s:\n    api_key_env: %s\n", settings.Agent, credential.Variable)
+	agent := appAgent{}
+	if endpoint, ok := x.Endpoints[settings.Agent]; ok {
+		agent.Provider, agent.BaseURL, agent.Models = endpoint.Provider, endpoint.BaseURL, endpoint.Models
+	}
+	if credential, value, found := (&preflight.Checker{Getenv: x.secret, AgentEndpoints: x.Endpoints}).Choose(settings.Agent); found {
+		agent.APIKeyEnv = credential.Variable
 		env = append(env, credential.Variable+"="+value)
 	}
-	if err := os.WriteFile(filepath.Join(configDir, "config.yaml"), []byte(appConfig), 0o600); err != nil {
+	appConfig, configErr := appConfigFile(settings.Agent, agent)
+	if configErr != nil {
+		return outcome, configErr
+	}
+	if err := os.WriteFile(filepath.Join(configDir, "config.yaml"), appConfig, 0o600); err != nil {
 		return outcome, err
 	}
 
@@ -343,6 +356,28 @@ func (x *Runner) secret(name string) string {
 		return ""
 	}
 	return x.Secrets(name)
+}
+
+// appAgent is the run's agent in code flower's config.
+type appAgent struct {
+	APIKeyEnv string   `yaml:"api_key_env,omitempty"`
+	Provider  string   `yaml:"provider,omitempty"`
+	BaseURL   string   `yaml:"base_url,omitempty"`
+	Models    []string `yaml:"models,omitempty"`
+}
+
+// appConfigFile is the config.yaml codeflower reads for a run: the agent's
+// key variable and what it is for, when there is either.
+func appConfigFile(name string, agent appAgent) ([]byte, error) {
+	header := []byte("# Written by codeflower-gardener for its runs.\n")
+	if agent.APIKeyEnv == "" && agent.Provider == "" && agent.BaseURL == "" {
+		return header, nil
+	}
+	data, err := yaml.Marshal(map[string]map[string]appAgent{"agents": {name: agent}})
+	if err != nil {
+		return nil, err
+	}
+	return append(header, data...), nil
 }
 
 // environment is the gardener's environment without the agents'

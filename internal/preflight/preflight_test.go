@@ -6,6 +6,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/lutrarutra/codeflower-gardener/internal/hostconfig"
 )
 
 func provider(t *testing.T, good string) *httptest.Server {
@@ -67,5 +69,45 @@ func TestUnreachableProviderIsOnlyAWarning(t *testing.T) {
 	result := c.Check(context.Background(), "dsh")
 	if !result.OK || !strings.Contains(result.Message, "could not be verified") {
 		t.Fatalf("%+v", result)
+	}
+}
+
+func TestCheckFollowsServeYmlsEndpoints(t *testing.T) {
+	server := provider(t, "good")
+	ctx := context.Background()
+	endpoints := map[string]hostconfig.Endpoint{
+		"dsh":      {BaseURL: server.URL + "/v1"},
+		"opencode": {Provider: "google"},
+	}
+	env := map[string]string{"DEEPSEEK_API_KEY": "good", "DSH_ENDPOINT_API_KEY": "bad", "OPENCODE_PROVIDER_API_KEY": "x"}
+	c := &Checker{Getenv: func(name string) string { return env[name] }, AgentEndpoints: endpoints}
+	// The endpoint's key, checked at its own model list; not DeepSeek's.
+	if result := c.Check(ctx, "dsh"); result.OK || result.Variable != "DSH_ENDPOINT_API_KEY" {
+		t.Fatalf("dsh: %+v", result)
+	}
+	env["DSH_ENDPOINT_API_KEY"] = "good"
+	if result := c.Check(ctx, "dsh"); !result.OK || !strings.Contains(result.Message, "works") {
+		t.Fatalf("dsh: %+v", result)
+	}
+	// A provider the gardener cannot check, whose key the agent can read.
+	if result := c.Check(ctx, "opencode"); !result.OK || !strings.Contains(result.Message, "not checked") {
+		t.Fatalf("opencode: %+v", result)
+	}
+	if c.KeptOutsideSandbox("opencode") || !c.KeptOutsideSandbox("dsh") {
+		t.Fatal("kept outside")
+	}
+	endpoints["opencode"] = hostconfig.Endpoint{Provider: "openrouter"}
+	if !c.KeptOutsideSandbox("opencode") {
+		t.Fatal("openrouter's key is kept outside")
+	}
+	// OpenCode without a provider: a key alone is not used.
+	delete(endpoints, "opencode")
+	if result := c.Check(ctx, "opencode"); result.Variable != "" || !strings.Contains(result.Message, "sign-in") {
+		t.Fatalf("opencode: %+v", result)
+	}
+	// An endpoint without a key.
+	delete(env, "DSH_ENDPOINT_API_KEY")
+	if result := c.Check(ctx, "dsh"); !result.OK || !strings.Contains(result.Message, "without a key") {
+		t.Fatalf("dsh: %+v", result)
 	}
 }

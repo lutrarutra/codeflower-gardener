@@ -28,9 +28,9 @@ printf '%s\n' \
   "" \
   "Text an agent reads (issues, comments, files, web pages) can contain instructions that" \
   "take it over (prompt injection). Such an agent can read what its sandbox holds: a Claude" \
-  "subscription token, a sign-in made in the agent's own window, or a DeepSeek key. Claude" \
-  "Code's and Codex's API keys stay outside the sandbox. Prefer an API key with a spending" \
-  "limit; for a Claude subscription, a token from \`claude setup-token\` over a sign-in." \
+  "subscription token, or a sign-in made in the agent's own window. The agents' API keys" \
+  "stay outside the sandbox. Prefer an API key with a spending limit; for a Claude" \
+  "subscription, a token from \`claude setup-token\` over a sign-in." \
   "" \
   "You are responsible for your instructions, configuration, supervision, and review of" \
   "agent actions and results. Use of this software is at your own risk. To the extent" \

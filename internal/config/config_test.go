@@ -134,7 +134,7 @@ func TestParseErrors(t *testing.T) {
 		"":                      "empty",
 		"version: 2\n":          "version: must be 1",
 		"version: 1\ntypo: 1\n": "field typo not found",
-		"version: 1\ndefaults:\n  agent: opencode\n":                                                              "defaults.agent",
+		"version: 1\ndefaults:\n  agent: gemini\n":                                                                "defaults.agent",
 		"version: 1\ndefaults:\n  timeout: soon\n":                                                                "not a duration",
 		"version: 1\naccess:\n  permission: read\n":                                                               "access.permission",
 		"version: 1\ntrigger: gardener\n":                                                                         "trigger: must start",
