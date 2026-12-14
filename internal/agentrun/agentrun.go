@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/lutrarutra/codeflower-gardener/internal/chats"
@@ -94,7 +95,19 @@ type Runner struct {
 	CheckImage string
 	// RunCheck replaces running a check in a container (tests).
 	RunCheck func(ctx context.Context, directory, command string, out io.Writer) (string, error)
+	// WrapUp is how long a stopping gardener lets codeflower wrap a run up
+	// after interrupting it, before it asks codeflower to stop at once
+	// (DefaultWrapUp when zero); StopWait is how long it then waits before
+	// killing codeflower (DefaultStopWait when zero).
+	WrapUp, StopWait time.Duration
 }
+
+// DefaultWrapUp and DefaultStopWait keep a stop under systemd's 90 s
+// (TimeoutStopSec in the README's unit).
+const (
+	DefaultWrapUp   = 45 * time.Second
+	DefaultStopWait = 30 * time.Second
+)
 
 func (x *Runner) engine() string {
 	if x.Engine == "" {
@@ -262,12 +275,29 @@ func (x *Runner) Agent(ctx context.Context, a Attempt, resultDir string, log io.
 	command := exec.CommandContext(ctx, x.Codeflower, args...)
 	command.Dir = work
 	command.Stdin = nil
-	command.Stdout, command.Stderr = log, log
+	var stderr tail
+	command.Stdout, command.Stderr = log, io.MultiWriter(log, &stderr)
 	command.Env = append(environment(), env...)
-	// Stopping the gardener interrupts codeflower as Ctrl-C would, so it
-	// stops the sandbox and records the attempt as interrupted.
-	command.Cancel = func() error { return command.Process.Signal(os.Interrupt) }
-	command.WaitDelay = time.Minute
+	// Stopping the gardener interrupts codeflower as Ctrl-C would: the agent
+	// wraps up and codeflower records the attempt as interrupted. If that
+	// takes longer than WrapUp, SIGTERM makes codeflower stop the sandbox at
+	// once. Only a codeflower that ignores both is killed, which would leave
+	// its container running.
+	wrapUp, stopWait := durationOr(x.WrapUp, DefaultWrapUp), durationOr(x.StopWait, DefaultStopWait)
+	exited := make(chan struct{})
+	defer close(exited)
+	command.Cancel = func() error {
+		go func() {
+			select {
+			case <-exited:
+			case <-time.After(wrapUp):
+				fmt.Fprintf(log, "=== still wrapping up after %s: stopping the sandbox\n", wrapUp)
+				_ = command.Process.Signal(syscall.SIGTERM)
+			}
+		}()
+		return command.Process.Signal(os.Interrupt)
+	}
+	command.WaitDelay = wrapUp + stopWait
 	err := command.Run()
 	var exit *exec.ExitError
 	switch {
@@ -299,6 +329,11 @@ func (x *Runner) Agent(ctx context.Context, a Attempt, resultDir string, log io.
 				_ = json.Unmarshal(data, &outcome.Result)
 			}
 		}
+	}
+	// A codeflower that failed before its task wrote a result says why on
+	// its standard error.
+	if outcome.Exit != 0 && outcome.Result.Message == "" {
+		outcome.Result.Message = stderr.lastError()
 	}
 	return outcome, nil
 }
@@ -469,6 +504,38 @@ func Allowlist(extra []string) string {
 		b.WriteString(host + "\n")
 	}
 	return b.String()
+}
+
+func durationOr(d, fallback time.Duration) time.Duration {
+	if d > 0 {
+		return d
+	}
+	return fallback
+}
+
+// tail keeps the end of what is written to it.
+type tail struct{ data []byte }
+
+const tailSize = 8 << 10
+
+func (t *tail) Write(p []byte) (int, error) {
+	t.data = append(t.data, p...)
+	if len(t.data) > tailSize {
+		t.data = t.data[len(t.data)-tailSize:]
+	}
+	return len(p), nil
+}
+
+// lastError is codeflower's last error line ("codeflower: …", without the
+// prefix), or else the last line written.
+func (t *tail) lastError() string {
+	lines := strings.Split(strings.TrimSpace(string(t.data)), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if rest, ok := strings.CutPrefix(strings.TrimSpace(lines[i]), "codeflower: "); ok {
+			return rest
+		}
+	}
+	return strings.TrimSpace(lines[len(lines)-1])
 }
 
 // WriteJSON writes a JSON file.

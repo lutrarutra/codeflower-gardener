@@ -180,6 +180,34 @@ func (s *Store) Delete(repo, id string) error {
 	return os.RemoveAll(directory)
 }
 
+// DeleteKeepingLog removes a chat's folder like Delete, but first moves its
+// log to the repository's failed/ folder as RUN.log, so that the reason a
+// chat never started can still be read. It returns the log's new path ("" when
+// there was none).
+func (s *Store) DeleteKeepingLog(repo, id, run string) (string, error) {
+	directory, err := s.Directory(repo, id)
+	if err != nil {
+		return "", err
+	}
+	if !idPattern.MatchString(run) {
+		return "", fmt.Errorf("run %q: bad name", run)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	kept := ""
+	if _, err := os.Stat(filepath.Join(directory, "log")); err == nil {
+		failed := filepath.Join(filepath.Dir(filepath.Dir(directory)), "failed")
+		if err := os.MkdirAll(failed, 0o700); err != nil {
+			return "", err
+		}
+		kept = filepath.Join(failed, run+".log")
+		if err := os.Rename(filepath.Join(directory, "log"), kept); err != nil {
+			return "", err
+		}
+	}
+	return kept, os.RemoveAll(directory)
+}
+
 // List returns every chat, oldest first.
 func (s *Store) List() ([]*Chat, error) {
 	s.mu.Lock()

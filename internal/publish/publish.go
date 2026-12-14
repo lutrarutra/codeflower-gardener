@@ -118,7 +118,7 @@ func (p *Publisher) Publish(ctx context.Context, r run.Run, resultDir string) (O
 	footer := p.Footer(r, usage)
 	switch {
 	case r.PR != 0:
-		return p.reply(ctx, r, status, summary, footer)
+		return p.reply(ctx, r, status, result, summary, footer)
 	case status.Changed:
 		return p.pullRequest(ctx, r, status, title(r, result, status), summary, footer)
 	case r.Issue != 0:
@@ -186,7 +186,7 @@ func originKind(r run.Run) string {
 
 // reply commits the changes on the pull request's branch, which must still
 // be where the agent started, and answers the request.
-func (p *Publisher) reply(ctx context.Context, r run.Run, status agentrun.Status, summary, footer string) (Outcome, error) {
+func (p *Publisher) reply(ctx context.Context, r run.Run, status agentrun.Status, result agentrun.AgentResult, summary, footer string) (Outcome, error) {
 	if !status.Changed {
 		outcome, err := p.answer(ctx, r, "I made no changes.\n\n"+summary, footer)
 		outcome.PR, outcome.Head = r.PR, status.Base
@@ -199,7 +199,13 @@ func (p *Publisher) reply(ctx context.Context, r run.Run, status agentrun.Status
 	if head != status.Base {
 		return p.Fail(ctx, r, "the branch moved while I was working, so I did not push my changes. Mention me again to go on from the new commits")
 	}
-	sha, err := p.commit(ctx, r, "Follow-up for @"+strings.Join(r.Senders, ", @"), false)
+	// The commit says what changed, in the agent's title; the asker is the
+	// fallback.
+	message := strings.TrimSpace(result.Title)
+	if message == "" {
+		message = "Follow-up for @" + strings.Join(r.Senders, ", @")
+	}
+	sha, err := p.commit(ctx, r, message, false)
 	if err != nil {
 		return p.Fail(ctx, r, err.Error())
 	}

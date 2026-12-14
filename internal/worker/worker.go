@@ -143,9 +143,13 @@ func (w *Worker) Do(ctx context.Context, r run.Run, resume bool) (publish.Outcom
 	fmt.Fprintf(log, "=== %s\n", outcome.Message)
 
 	// A chat whose session never started is not kept: the next request
-	// starts it again.
+	// starts it again. Its log is, to show why.
 	if chat.TaskFolder == "" {
-		_ = w.Store.Delete(r.Repo, r.Chat)
+		if kept, deleteErr := w.Store.DeleteKeepingLog(r.Repo, r.Chat, r.ID); kept != "" {
+			w.logf("%s %s: the run never started a session; its log is %s", r.Repo, r.Chat, kept)
+		} else if deleteErr != nil {
+			w.logf("%s %s: removing the chat: %v", r.Repo, r.Chat, deleteErr)
+		}
 		return outcome, err
 	}
 	chat.Running = nil

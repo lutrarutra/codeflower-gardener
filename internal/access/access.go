@@ -55,14 +55,28 @@ func Check(ctx context.Context, api API, user github.User, rules config.Access, 
 		}
 		return decision, nil
 	}
-	if !AtLeast(role, rules.Permission) {
+	required := requiredRole(rules.Permission)
+	if !AtLeast(role, required) {
 		if collaborator {
-			decision.Explain = fmt.Sprintf("@%s, starting %s needs the %s role or higher here; you have %s (`access.permission` in `%s`).", user.Login, what, rules.Permission, role, config.Path)
+			decision.Explain = fmt.Sprintf("@%s, starting %s needs the %s role or higher here; you have %s (`access.permission` in `%s`).", user.Login, what, required, role, config.Path)
 		}
 		return decision, nil
 	}
 	decision.Allowed = true
 	return decision, nil
+}
+
+// requiredRole is the role rules ask for, safe when they ask for none (a zero
+// config.Access, which config fills in with write) or for one access does not
+// know (which config refuses): those rank 0, which would let anyone through.
+func requiredRole(permission string) string {
+	switch {
+	case permission == "":
+		return "write"
+	case !slices.Contains(config.Permissions, permission):
+		return "admin"
+	}
+	return permission
 }
 
 func listUsers(users []string) string {

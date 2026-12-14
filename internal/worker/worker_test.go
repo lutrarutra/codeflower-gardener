@@ -249,6 +249,7 @@ func TestIssueChatOpensAPRAndAMentionContinuesIt(t *testing.T) {
 test -f "$CODE/notes.txt" || exit 7
 echo 'func nilSafe() {}' >> "$CODE/main.go"
 printf 'Handled nil.\n' > "$OUT/summary.md"
+printf '{"title": "Handle nil"}' > "$OUT/result.json"
 `)
 	ack, _ := w.gh.CreateComment(context.Background(), pr.Number, "Continuing the chat")
 	followup := run.Run{ID: "issue-12-2", Repo: repo, Kind: run.KindFollowUp, Chat: "issue-12", Issue: 12, PR: pr.Number, Base: "main",
@@ -268,7 +269,7 @@ printf 'Handled nil.\n' > "$OUT/summary.md"
 	if !strings.Contains(string(prompt), "also handle nil") || !strings.Contains(string(prompt), "Add notes") || strings.Contains(string(prompt), "Working on it") {
 		t.Fatalf("follow-up prompt:\n%s", prompt)
 	}
-	if log := git(t, w.root, "--git-dir="+w.origin, "log", "--format=%s", "main..gardener/issue-12"); log != "Follow-up for @writer\nAdd notes\nFix the crash (#12)" {
+	if log := git(t, w.root, "--git-dir="+w.origin, "log", "--format=%s", "main..gardener/issue-12"); log != "Handle nil\nAdd notes\nFix the crash (#12)" {
 		t.Fatalf("branch %q", log)
 	}
 	if body := w.gh.BotComments(pr.Number)[0]; !strings.Contains(body, "I pushed") || !strings.Contains(body, "Handled nil.") {
@@ -397,14 +398,18 @@ cd `+other+` && echo person > person.txt && git add -A && git -c user.name=p -c 
 
 func TestAStartThatFailsKeepsNoChat(t *testing.T) {
 	w := newWorld(t)
-	w.agent(`echo "no engine" >&2; exit 1`, "")
+	w.agent(`echo "Starting a code flower task" >&2; echo "codeflower: network isolation needs Linux" >&2; echo "a later line" >&2; exit 1`, "")
 	r := issueRun(w)
 	outcome := w.do(r)
-	if !outcome.Failed || !strings.Contains(w.gh.BotComments(12)[0], "codeflower task failed (exit 1)") {
+	if !outcome.Failed || !strings.Contains(w.gh.BotComments(12)[0], "codeflower task failed (exit 1): network isolation needs Linux") {
 		t.Fatalf("%+v / %v", outcome, w.gh.BotComments(12))
 	}
 	if w.store.Has(repo, "issue-12") {
 		t.Fatal("a chat whose session never started was kept")
+	}
+	kept, err := os.ReadFile(filepath.Join(w.store.Root, "repos", "owner", "repo", "failed", r.ID+".log"))
+	if err != nil || !strings.Contains(string(kept), "network isolation needs Linux") {
+		t.Fatalf("the failed start's log: %v\n%s", err, kept)
 	}
 }
 
@@ -439,7 +444,9 @@ func TestStoppingKeepsTheRun(t *testing.T) {
 	// Interrupt only once the agent sleeps: bash, /bin/sh on macOS, goes on
 	// with a script after an interrupt that reached it while it waited on a
 	// command that exited normally, so an earlier interrupt would be lost.
-	w.agent("", `touch "$TASK/attempts/$N/sleeping"; exec sleep 30`)
+	// The marker is written by the shell itself, not by a command (touch),
+	// for the same reason.
+	w.agent("", `: > "$TASK/attempts/$N/sleeping"; exec sleep 30`)
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
 		for range 200 {
@@ -479,6 +486,34 @@ func TestStoppingKeepsTheRun(t *testing.T) {
 }
 
 // The chat record is plain JSON, readable by people.
+// TestStoppingEscalates: an agent that does not end on the interrupt (a long
+// wrap-up) gets SIGTERM after WrapUp, so codeflower stops its sandbox rather
+// than being killed.
+func TestStoppingEscalates(t *testing.T) {
+	w := newWorld(t)
+	w.worker.Runner.WrapUp, w.worker.Runner.StopWait = 500*time.Millisecond, 5*time.Second
+	terminated := filepath.Join(w.root, "terminated")
+	w.agent("", `trap '' INT; trap 'touch `+terminated+`; exit 143' TERM; touch "$TASK/attempts/$N/sleeping"; while :; do sleep 0.1; done`)
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		for range 200 {
+			if found, _ := filepath.Glob(filepath.Join(w.project, "tasks", "*", "attempts", "1", "sleeping")); len(found) > 0 {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		cancel()
+	}()
+	started := time.Now()
+	_, err := w.worker.Do(ctx, issueRun(w), false)
+	if !errors.Is(err, worker.ErrInterrupted) || time.Since(started) > 4*time.Second {
+		t.Fatalf("Do: %v after %s", err, time.Since(started))
+	}
+	if _, err := os.Stat(terminated); err != nil {
+		t.Fatal("the agent was not sent SIGTERM")
+	}
+}
+
 func TestChatRecord(t *testing.T) {
 	w := newWorld(t)
 	w.agent("", fix)
