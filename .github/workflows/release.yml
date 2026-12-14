@@ -40,5 +40,20 @@ jobs:
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" build/dist/* --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
+        run: |
+          cat > notes.md <<'NOTES'
+          ## Install
+
+          On Linux and macOS:
+
+          ```sh
+          curl -fsSL https://raw.githubusercontent.com/lutrarutra/codeflower-gardener/main/install.sh | sh
+          ```
+
+          Or download the binary for your system below (`codeflower-gardener-<version>-<os>-<arch>`),
+          check it against `SHA256SUMS`, make it executable and put it on your `PATH`. Already installed:
+          `codeflower-gardener update`.
+
+          NOTES
+          gh release create "$GITHUB_REF_NAME" build/dist/* --verify-tag --generate-notes --notes-file notes.md --title "$GITHUB_REF_NAME"
 

@@ -46,3 +46,53 @@ jobs:
       - name: Check the examples
         if: runner.os == 'Linux'
         run: make examples
+
+  # Installs the latest release with the script the README tells people to pipe into sh.
+  install:
+    name: Install script (${{ matrix.os }})
+    # It installs the previous release, so it says nothing about the one being built.
+    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check the script
+        if: runner.os == 'Linux'
+        run: shellcheck install.sh
+
+      - name: Install the latest release
+        env:
+          CODEFLOWER_GARDENER_INSTALL_DIR: ${{ runner.temp }}/bin
+        run: |
+          # The script asks for y on the terminal, so it runs on one.
+          python3 - <<'PY'
+          import errno
+          import os
+          import pty
+          import sys
+
+          pid, terminal = pty.fork()
+          if pid == 0:
+              os.execv("/bin/sh", ["sh", "install.sh"])
+          os.write(terminal, b"y\n")
+          while True:
+              try:
+                  output = os.read(terminal, 4096)
+              except OSError as error:
+                  if error.errno == errno.EIO:
+                      break
+                  raise
+              if not output:
+                  break
+              sys.stdout.buffer.write(output)
+              sys.stdout.buffer.flush()
+          _, status = os.waitpid(pid, 0)
+          if os.WIFEXITED(status):
+              sys.exit(os.WEXITSTATUS(status))
+          sys.exit(128 + os.WTERMSIG(status))
+          PY
+          "$CODEFLOWER_GARDENER_INSTALL_DIR/codeflower-gardener" --version

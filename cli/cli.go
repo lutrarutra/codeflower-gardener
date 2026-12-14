@@ -44,7 +44,7 @@ reach.`,
 		return hostconfig.DefaultPath()
 	}
 	root.AddCommand(initCommand(path), serveCommand(path), runCommand(path), statusCommand(path),
-		loginCommand(path), doctorCommand(path), validateCommand())
+		loginCommand(path), doctorCommand(path), validateCommand(), updateCommand(version, path))
 	return root
 }
 

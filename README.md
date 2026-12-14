@@ -32,9 +32,21 @@ You need:
 - an address GitHub can reach the machine at: see [Making it reachable](#making-it-reachable).
   No inbound port has to be opened.
 
-Download `codeflower-gardener` from the
-[releases](https://github.com/lutrarutra/codeflower-gardener/releases) and run it in your
-repository's checkout:
+Install it on Linux or macOS:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/lutrarutra/codeflower-gardener/main/install.sh | sh
+```
+
+The script checks the release's checksum, shows a usage disclaimer you confirm with `y`, and
+installs into `~/.local/bin`. `CODEFLOWER_GARDENER_INSTALL_DIR` picks another folder and
+`CODEFLOWER_GARDENER_VERSION=vX.Y.Z` another release. The
+[releases](https://github.com/lutrarutra/codeflower-gardener/releases) also have the binaries
+(`codeflower-gardener-<version>-<os>-<arch>`). `codeflower-gardener update` installs the latest
+release in place of the one you run (`--check` only says whether there is one); restart `serve`
+afterwards, and its runs resume. To uninstall, delete the binary.
+
+Then run it in your repository's checkout:
 
 ```sh
 codeflower-gardener init --public-url https://gardener.example.org
