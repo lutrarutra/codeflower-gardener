@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -48,14 +49,17 @@ type Settings struct {
 	// Setup is a hint for the agent: the command that installs the repo's
 	// dependencies. The agent sets up the toolchain itself either way.
 	Setup string `yaml:"setup,omitempty" json:"setup,omitempty"`
-	// Network adds hosts to the sandbox's allowlist; ["open"] turns network
-	// isolation off.
+	// IsolateNetwork limits the sandbox's network to the agent's provider,
+	// the package sources and Network (codeflower's --isolate-network, which
+	// needs Linux). Off unless set: the network is open, as in codeflower.
+	IsolateNetwork *bool `yaml:"isolate_network,omitempty" json:"isolate_network,omitempty"`
+	// Network adds hosts to an isolated sandbox's allowlist.
 	Network []string `yaml:"network,omitempty" json:"network,omitempty"`
 }
 
-// OpenNetwork reports whether the settings turn network isolation off.
-func (s Settings) OpenNetwork() bool {
-	return slices.Contains(s.Network, "open")
+// Isolated reports whether the settings isolate the sandbox's network.
+func (s Settings) Isolated() bool {
+	return s.IsolateNetwork != nil && *s.IsolateNetwork
 }
 
 // Access says who may start issue and reply runs.
@@ -191,8 +195,11 @@ func (c *Config) Validate() error {
 			add("%s.timeout: must not be negative", where)
 		}
 		for _, host := range s.Network {
-			if host != "open" && !hostPattern.MatchString(host) {
-				add("%s.network: %q is not a host name (or @preset, or open)", where, host)
+			switch {
+			case host == "open":
+				add("%s.network: the network is open unless isolate_network is true, so open is not needed", where)
+			case !hostPattern.MatchString(host):
+				add("%s.network: %q is not a host name (or @preset)", where, host)
 			}
 		}
 	}
@@ -243,6 +250,21 @@ func (c *Config) Validate() error {
 		checkSettings("replies", c.Replies.Settings)
 		if c.Replies.Access != nil {
 			checkAccess("replies.access", *c.Replies.Access)
+		}
+	}
+	// network names hosts for an isolated sandbox only.
+	resolved := map[string]Settings{"defaults": Resolve(c.Defaults)}
+	for _, name := range c.TaskNames() {
+		if c.Tasks[name] != nil {
+			resolved["tasks."+name] = c.TaskSettings(name)
+		}
+	}
+	if c.Issues != nil {
+		resolved["issues"] = c.IssueSettings()
+	}
+	for _, where := range slices.Sorted(maps.Keys(resolved)) {
+		if s := resolved[where]; len(s.Network) > 0 && !s.Isolated() {
+			add("%s.network: lists hosts for an isolated sandbox, but isolate_network is not true there: set it, or remove network", where)
 		}
 	}
 	if len(problems) > 0 {
@@ -341,6 +363,9 @@ func Resolve(layers ...Settings) Settings {
 		}
 		if out.Setup == "" {
 			out.Setup = layer.Setup
+		}
+		if out.IsolateNetwork == nil {
+			out.IsolateNetwork = layer.IsolateNetwork
 		}
 		if out.Network == nil && layer.Network != nil {
 			out.Network = layer.Network

@@ -223,7 +223,7 @@ func TestIssueChatOpensAPRAndAMentionContinuesIt(t *testing.T) {
 		t.Fatalf("answer %q", answer)
 	}
 	args := w.lastCall()
-	if args[0] != "task" || !contains(args, "--state") || !contains(args, w.project) || !contains(args, "--isolate-network") || !contains(args, "--skip-report") {
+	if args[0] != "task" || !contains(args, "--state") || !contains(args, w.project) || contains(args, "--isolate-network") || !contains(args, "--skip-report") {
 		t.Fatalf("start args %v", args)
 	}
 	chat := w.chat("issue-12")
@@ -285,6 +285,19 @@ printf 'Handled nil.\n' > "$OUT/summary.md"
 func taskRun() run.Run {
 	return run.Run{ID: "task-deps-1", Repo: repo, Kind: run.KindTask, Chat: "task-deps-20261212-1023", Task: "deps", Base: "main", Ref: "main",
 		Branch: "gardener/deps", Settings: config.Settings{Agent: "claude", MaxRounds: 1}, Output: "pull-request", Source: "Update."}
+}
+
+func TestIsolationOnlyWhenAsked(t *testing.T) {
+	w := newWorld(t)
+	w.agent("", fix)
+	r := taskRun()
+	on := true
+	r.Settings.IsolateNetwork, r.Settings.Network = &on, []string{"registry.example.org"}
+	w.do(r)
+	args := w.lastCall()
+	if !contains(args, "--isolate-network") || !contains(args, "--allowlist") {
+		t.Fatalf("start args %v", args)
+	}
 }
 
 func TestWorkflowChangesAreRefused(t *testing.T) {

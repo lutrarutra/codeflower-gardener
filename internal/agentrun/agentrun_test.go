@@ -79,14 +79,14 @@ func TestReadRegularRefusesLinks(t *testing.T) {
 }
 
 func TestAllowlist(t *testing.T) {
-	text := Allowlist([]string{"registry.example.org", "@npm", "open"})
+	text := Allowlist([]string{"registry.example.org", "@npm"})
 	lines := strings.Split(strings.TrimSpace(text), "\n")
 	for _, want := range []string{"@conda", "@pypi", "@npm", "@github", "proxy.golang.org", "static.rust-lang.org", "registry.example.org"} {
 		if !slices.Contains(lines, want) {
 			t.Errorf("allowlist lacks %q:\n%s", want, text)
 		}
 	}
-	if strings.Count(text, "@npm\n") != 1 || slices.Contains(lines, "open") {
-		t.Errorf("duplicates or open:\n%s", text)
+	if strings.Count(text, "@npm\n") != 1 {
+		t.Errorf("duplicates:\n%s", text)
 	}
 }

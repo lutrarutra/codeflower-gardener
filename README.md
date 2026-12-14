@@ -161,7 +161,8 @@ defaults:                   # every section below can override any of these
   max_rounds: 3             # turns per run at most: the first, plus being sent back to unfinished work
   timeout: 60m
   setup: npm ci             # a hint; the agent installs the toolchain itself
-  network: [registry.example.org]   # hosts beyond the default package sources, or [open]
+  isolate_network: true     # off unless set: limit the sandbox's network (Linux only)
+  network: [registry.example.org]   # with isolate_network: hosts beyond the package sources
 
 access:                     # who may start issue runs and follow-ups
   permission: write         # triage, write, maintain or admin
@@ -241,11 +242,12 @@ token, so your CI runs on them. Then it writes the pull request, issue or answer
 
 The gardener holds the only credentials:
 
-- The sandbox never gets a GitHub token. Its network is limited to the agent's provider and
-  package sources: conda-forge, PyPI, npm, GitHub, Go, crates.io, Maven and RubyGems, plus your
-  `network` hosts. The agent installs the toolchain the repository asks for (from
-  `.tool-versions`, `go.mod`, `package.json`, `rust-toolchain.toml`, CI workflows) and runs the
-  tests.
+- The sandbox never gets a GitHub token. Its network is open, as in code flower, unless the
+  config sets `isolate_network: true`: then it reaches only the agent's provider and package
+  sources (conda-forge, PyPI, npm, GitHub, Go, crates.io, Maven and RubyGems) plus your `network`
+  hosts. Isolation needs Linux: Docker on macOS cannot do it. The agent installs the toolchain the
+  repository asks for (from `.tool-versions`, `go.mod`, `package.json`, `rust-toolchain.toml`, CI
+  workflows) and runs the tests.
 - The agent can change anything in its clone, `.git` included. So the gardener never runs git with
   that `.git` (its hooks or `core.fsmonitor` would run on your machine). It collects the changes
   with a git directory of its own, which is never mounted into the sandbox.

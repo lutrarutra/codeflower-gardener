@@ -11,7 +11,8 @@ defaults:
   max_rounds: 3                  # turns per run at most: the first, plus being sent back to unfinished work
   timeout: 60m
   # setup: npm ci                # a hint; the agent installs the toolchain itself
-  # network: [registry.example.org]   # hosts beyond the default package sources, or [open]
+  # isolate_network: true       # limit the network to the agent's provider and package sources (Linux)
+  # network: [registry.example.org]   # with isolate_network: more hosts it may reach
 
 # Who may start issue runs and pull request follow-ups.
 access:

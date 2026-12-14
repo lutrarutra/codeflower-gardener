@@ -126,8 +126,8 @@ func settingsText(s config.Settings) string {
 		text += ", effort " + s.Effort
 	}
 	text += fmt.Sprintf(", %d rounds, timeout %s", s.MaxRounds, time.Duration(s.Timeout))
-	if s.OpenNetwork() {
-		text += ", open network"
+	if s.Isolated() {
+		text += ", isolated network"
 	}
 	return text
 }

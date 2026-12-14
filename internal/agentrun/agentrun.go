@@ -241,7 +241,7 @@ func (x *Runner) Agent(ctx context.Context, a Attempt, resultDir string, log io.
 		args = ContinueArgs(settings, x.engine(), a.TaskFolder)
 	} else {
 		args = StartArgs(settings, x.engine(), a.Project, a.Folders)
-		if !settings.OpenNetwork() {
+		if settings.Isolated() {
 			allowlist := filepath.Join(work, "allowed-hosts.txt")
 			if err := os.WriteFile(allowlist, []byte(Allowlist(settings.Network)), 0o600); err != nil {
 				return outcome, err
@@ -462,7 +462,7 @@ func Allowlist(extra []string) string {
 	b.WriteString("# Written by codeflower-gardener: package sources, then the config's network hosts.\n")
 	seen := map[string]bool{}
 	for _, host := range append(slices.Clone(DefaultHosts), extra...) {
-		if host == "open" || seen[host] {
+		if seen[host] {
 			continue
 		}
 		seen[host] = true

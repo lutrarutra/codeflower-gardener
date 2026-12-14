@@ -60,10 +60,11 @@
         "timeout": { "type": "string", "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$", "description": "e.g. 90m or 1h30m." },
         "options": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Other agent settings by id." },
         "setup": { "type": "string", "description": "A hint: the command that installs the repository's dependencies." },
+        "isolate_network": { "type": "boolean", "default": false, "description": "Limit the sandbox's network to the agent's provider, the package sources and network (Linux only). Off unless set." },
         "network": {
           "type": "array",
           "items": { "type": "string" },
-          "description": "Hosts the sandbox may reach beyond the default package sources (or @preset); [open] turns isolation off."
+          "description": "With isolate_network: hosts the sandbox may reach beyond the default package sources (or @preset)."
         }
       }
     },

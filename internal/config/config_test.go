@@ -13,6 +13,7 @@ defaults:
   model: opus
   effort: high
   timeout: 45m
+  isolate_network: true
   network: [registry.example.org, "*.example.com"]
 access:
   permission: write
@@ -133,17 +134,20 @@ func TestParseErrors(t *testing.T) {
 		"":                      "empty",
 		"version: 2\n":          "version: must be 1",
 		"version: 1\ntypo: 1\n": "field typo not found",
-		"version: 1\ndefaults:\n  agent: opencode\n":                                          "defaults.agent",
-		"version: 1\ndefaults:\n  timeout: soon\n":                                            "not a duration",
-		"version: 1\naccess:\n  permission: read\n":                                           "access.permission",
-		"version: 1\ntrigger: gardener\n":                                                     "trigger: must start",
-		"version: 1\ntasks:\n  Bad_Name:\n    schedule: daily\n    prompt: x.md\n":            "names are lowercase",
-		"version: 1\ntasks:\n  doctor:\n    schedule: daily\n    prompt: x.md\n":              "not doctor",
-		"version: 1\ntasks:\n  a:\n    schedule: hourly\n    prompt: x.md\n":                  "five fields",
-		"version: 1\ntasks:\n  a:\n    schedule: daily\n":                                     "prompt",
-		"version: 1\ntasks:\n  a:\n    schedule: daily\n    prompt: x\n    output: comment\n": "output",
-		"version: 1\nreplies:\n  agent: codex\n":                                              "agent and model come from the pull request",
-		"version: 1\ndefaults:\n  network: [\"http://x\"]\n":                                  "not a host name",
+		"version: 1\ndefaults:\n  agent: opencode\n":                                                              "defaults.agent",
+		"version: 1\ndefaults:\n  timeout: soon\n":                                                                "not a duration",
+		"version: 1\naccess:\n  permission: read\n":                                                               "access.permission",
+		"version: 1\ntrigger: gardener\n":                                                                         "trigger: must start",
+		"version: 1\ntasks:\n  Bad_Name:\n    schedule: daily\n    prompt: x.md\n":                                "names are lowercase",
+		"version: 1\ntasks:\n  doctor:\n    schedule: daily\n    prompt: x.md\n":                                  "not doctor",
+		"version: 1\ntasks:\n  a:\n    schedule: hourly\n    prompt: x.md\n":                                      "five fields",
+		"version: 1\ntasks:\n  a:\n    schedule: daily\n":                                                         "prompt",
+		"version: 1\ntasks:\n  a:\n    schedule: daily\n    prompt: x\n    output: comment\n":                     "output",
+		"version: 1\nreplies:\n  agent: codex\n":                                                                  "agent and model come from the pull request",
+		"version: 1\ndefaults:\n  network: [\"http://x\"]\n":                                                      "not a host name",
+		"version: 1\ndefaults:\n  network: [open]\n":                                                              "open is not needed",
+		"version: 1\ndefaults:\n  network: [x.org]\n":                                                             "isolate_network is not true",
+		"version: 1\ndefaults:\n  isolate_network: true\nissues:\n  isolate_network: false\n  network: [x.org]\n": "issues.network",
 	}
 	for text, want := range cases {
 		_, err := Parse([]byte(text))
@@ -153,12 +157,22 @@ func TestParseErrors(t *testing.T) {
 	}
 }
 
-func TestNetworkOpen(t *testing.T) {
-	c, err := Parse([]byte("version: 1\ndefaults:\n  network: [open]\n"))
+func TestNetworkIsOpenUnlessIsolated(t *testing.T) {
+	c, err := Parse([]byte("version: 1\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !c.IssueSettings().OpenNetwork() {
-		t.Fatal("network: [open]")
+	if c.IssueSettings().Isolated() {
+		t.Fatal("isolated without isolate_network")
+	}
+	c, err = Parse([]byte("version: 1\ndefaults:\n  isolate_network: true\n  network: [x.org]\ntasks:\n  open:\n    schedule: daily\n    prompt: p.md\n    isolate_network: false\n    network: []\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := c.IssueSettings(); !s.Isolated() || len(s.Network) != 1 {
+		t.Fatalf("issues %+v", s)
+	}
+	if c.TaskSettings("open").Isolated() {
+		t.Fatal("a task turns isolation off again")
 	}
 }
