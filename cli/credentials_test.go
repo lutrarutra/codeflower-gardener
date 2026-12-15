@@ -59,13 +59,20 @@ func TestDoctorWarnsAboutCredentialsTheAgentCanRead(t *testing.T) {
 		{"private, sign-in", true, "claude", nil, true, ""},
 		{"private, setup token", true, "claude", map[string]string{"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-x"}, false, ""},
 		{"private, sign-in over a key", true, "claude", map[string]string{"ANTHROPIC_API_KEY": "sk-ant-api03-x"}, true, "takes the place of ANTHROPIC_API_KEY"},
+		// Antigravity's sign-in is likely against Google's terms in a gardener, even on a private repository.
+		{"private, Antigravity key", true, "antigravity", map[string]string{"GEMINI_API_KEY": "x"}, false, ""},
+		{"private, Antigravity sign-in", true, "antigravity", nil, true, "likely against Google's terms"},
+		{"private, Antigravity sign-in over a key", true, "antigravity", map[string]string{"GEMINI_API_KEY": "x"}, true, "takes the place of GEMINI_API_KEY"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			project := t.TempDir()
 			if c.signIn {
-				home := filepath.Join(project, "harness", "claude")
-				os.MkdirAll(home, 0o700)
-				os.WriteFile(filepath.Join(home, ".credentials.json"), []byte("{}"), 0o600)
+				file := map[string]string{
+					"claude":      filepath.Join(project, "harness", "claude", ".credentials.json"),
+					"antigravity": filepath.Join(project, "home", ".gemini", "antigravity-cli", "antigravity-oauth-token"),
+				}[c.agent]
+				os.MkdirAll(filepath.Dir(file), 0o700)
+				os.WriteFile(file, []byte("{}"), 0o600)
 			}
 			warnings := credentialWarnings(context.Background(), repositoryServer(t, c.private, c.agent), checkerWith(c.variables), project)
 			got := strings.Join(warnings, "\n")

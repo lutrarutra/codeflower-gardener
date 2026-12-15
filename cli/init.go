@@ -71,10 +71,11 @@ nothing else.`,
 
 // agentDetails describe the agents in init's menu.
 var agentDetails = map[string]string{
-	"claude":   "Claude Code (Anthropic)",
-	"codex":    "Codex (OpenAI)",
-	"dsh":      "DeepSeek's dsh, or an OpenAI-compatible endpoint of your own",
-	"opencode": "OpenCode: OpenRouter, Anthropic, OpenAI, an endpoint of your own, …",
+	"claude":      "Claude Code (Anthropic)",
+	"codex":       "Codex (OpenAI)",
+	"dsh":         "DeepSeek's dsh, or an OpenAI-compatible endpoint of your own",
+	"opencode":    "OpenCode: OpenRouter, Anthropic, OpenAI, an endpoint of your own, …",
+	"antigravity": "Antigravity (Google's Gemini), with a Gemini API key",
 }
 
 // knownAgents are config.Agents, for code where config names serve.yml.
@@ -319,9 +320,10 @@ func chooseApp(ctx context.Context, o initOptions, host *hostconfig.Config, owne
 
 // keySources say where each agent's API key comes from.
 var keySources = map[string]string{
-	"claude": "console.anthropic.com",
-	"codex":  "platform.openai.com",
-	"dsh":    "platform.deepseek.com",
+	"claude":      "console.anthropic.com",
+	"codex":       "platform.openai.com",
+	"dsh":         "platform.deepseek.com",
+	"antigravity": "aistudio.google.com",
 }
 
 // providerKeySources are where OpenCode's providers that code flower keeps
@@ -437,6 +439,9 @@ func askCredential(ctx context.Context, agent string, host *hostconfig.Config, p
 		"in "+agent+"'s terminal UI; stored in the project with a refresh token: avoid on public repositories"
 	if endpoint.BaseURL != "" {
 		signInLabel, signInDetail = "No key", "the endpoint takes none"
+	}
+	if terms := preflight.SignInTerms[agent]; terms != "" {
+		signInDetail += "; " + terms
 	}
 	options = append(options, option{Key: "s", Label: signInLabel, Detail: signInDetail})
 	n, err := p.choose("How does "+agent+" sign in?", options, 0)

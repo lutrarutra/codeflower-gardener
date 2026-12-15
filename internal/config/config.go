@@ -22,7 +22,9 @@ const Path = ".github/codeflower-gardener.yml"
 
 // Agents are the agents a run may use. OpenCode's key is for the provider
 // serve.yml names (agents.opencode), else it uses the project's sign-in.
-var Agents = []string{"claude", "codex", "dsh", "opencode"}
+// Antigravity's sign-in is likely against Google's terms here
+// (preflight.SignInTerms): a Gemini API key is not.
+var Agents = []string{"claude", "codex", "dsh", "opencode", "antigravity"}
 
 // Permissions are the repository roles access may require, lowest first.
 // Read is left out: on a public repository everyone has it.

@@ -259,6 +259,9 @@ func signInAgent(ctx context.Context, config *hostconfig.Config, repo, agent str
 	if !contains(knownAgents(), agent) {
 		return fmt.Errorf("agent %q: choose one of %s", agent, strings.Join(knownAgents(), ", "))
 	}
+	if terms := preflight.SignInTerms[agent]; terms != "" {
+		fmt.Fprintf(out, "Note: %s. %s in secrets.env takes its place.\n", terms, preflight.Credentials[agent][0].Variable)
+	}
 	project := config.ProjectDirectory(config.Canonical(repo))
 	if err := os.MkdirAll(project, 0o700); err != nil {
 		return err
@@ -287,6 +290,8 @@ func signInAgent(ctx context.Context, config *hostconfig.Config, repo, agent str
 var signInHints = map[string]string{
 	"claude":   "type /login and choose your subscription or a key",
 	"opencode": "type /connect and choose a provider",
+	// Its terms page comes first, with the box that lets Google use your data ticked.
+	"antigravity": "it asks on its first start: its terms page, where you can untick data use, then Google's sign-in, whose code you paste back",
 }
 
 func doctorCommand(path func() (string, error)) *cobra.Command {
@@ -421,7 +426,8 @@ func doctor(ctx context.Context, path func() (string, error), out io.Writer) err
 // the agent in the sandbox can read, which a prompt injection in an issue or
 // comment could make it send out: on a public repository, a subscription
 // token or a sign-in; anywhere, a sign-in in the project that silently takes
-// the place of an API key code flower would keep outside the sandbox.
+// the place of an API key code flower would keep outside the sandbox, and a
+// sign-in the agent's terms likely forbid in a gardener (SignInTerms).
 func credentialWarnings(ctx context.Context, api *github.Client, checker *preflight.Checker, project string) []string {
 	repository, err := api.Repository(ctx)
 	if err != nil {
@@ -446,6 +452,9 @@ func credentialWarnings(ctx context.Context, api *github.Client, checker *prefli
 			warnings = append(warnings, fmt.Sprintf("%s: %s is in the sandbox, where the agent can read it, and anyone can write issues here: a prompt injection could make the agent send it out. An API key with a spending limit is safer", agent, credential.Variable))
 		case !repository.Private && !keyed:
 			warnings = append(warnings, fmt.Sprintf("%s: the sign-in is stored in the project with a refresh token, where the agent can read it, and anyone can write issues here: a prompt injection could make the agent send it out. An API key with a spending limit is safer", agent))
+		}
+		if terms := preflight.SignInTerms[agent]; terms != "" && (!keyed || signIn != "") {
+			warnings = append(warnings, fmt.Sprintf("%s: %s", agent, terms))
 		}
 	}
 	return warnings
@@ -476,6 +485,11 @@ func projectSignIn(project, agent string) string {
 	switch agent {
 	case "claude":
 		path := filepath.Join(project, "harness", "claude", ".credentials.json")
+		if _, err := os.Stat(path); err == nil {
+			return path
+		}
+	case "antigravity":
+		path := filepath.Join(project, "home", ".gemini", "antigravity-cli", "antigravity-oauth-token")
 		if _, err := os.Stat(path); err == nil {
 			return path
 		}

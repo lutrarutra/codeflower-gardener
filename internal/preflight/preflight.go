@@ -28,6 +28,15 @@ var Credentials = map[string][]Credential{
 	"claude": {{"ANTHROPIC_API_KEY", "api_key"}, {"CLAUDE_CODE_OAUTH_TOKEN", "oauth_token"}},
 	"codex":  {{"OPENAI_API_KEY", "api_key"}, {"CODEX_API_KEY", "api_key"}},
 	"dsh":    {{"DEEPSEEK_API_KEY", "api_key"}},
+	// A Gemini API key from Google AI Studio.
+	"antigravity": {{"GEMINI_API_KEY", "api_key"}},
+}
+
+// SignInTerms are the agents whose sign-in in the project a gardener can use
+// although their terms likely forbid it there, and why: init, login, the
+// checks before a run and doctor say so.
+var SignInTerms = map[string]string{
+	"antigravity": "using a personal Antigravity sign-in in a gardener is likely against Google's terms, which forbid sharing one person's entitlements with others, as answering other people's issues does; a Gemini API key is not",
 }
 
 // EndpointCredentials are the secrets of an agent whose key is for the
@@ -53,7 +62,7 @@ var ProxiedProviders = map[string]struct{ ModelList, Header string }{
 // Variables are every credential variable, for passing them on.
 func Variables() []string {
 	var names []string
-	for _, agent := range []string{"claude", "codex", "dsh", "opencode"} {
+	for _, agent := range []string{"claude", "codex", "dsh", "opencode", "antigravity"} {
 		for _, credential := range Credentials[agent] {
 			names = append(names, credential.Variable)
 		}
@@ -99,7 +108,7 @@ func (c *Checker) Credentials(agent string) []Credential {
 // the proxy does not know are in the sandbox, where the agent can read them.
 func (c *Checker) KeptOutsideSandbox(agent string) bool {
 	switch agent {
-	case "claude", "codex", "dsh":
+	case "claude", "codex", "dsh", "antigravity":
 		return true
 	case "opencode":
 		endpoint, _ := c.endpoint(agent)
@@ -119,6 +128,8 @@ var endpoints = map[string]string{
 	"claude": "https://api.anthropic.com/v1/models?limit=1",
 	"codex":  "https://api.openai.com/v1/models",
 	"dsh":    "https://api.deepseek.com/models",
+	// Google's key header (x-goog-api-key), as Antigravity sends it.
+	"antigravity": "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1",
 }
 
 // Result is the outcome for one agent.
@@ -148,6 +159,8 @@ func (c *Checker) Check(ctx context.Context, agent string) Result {
 	credential, value, found := c.Choose(agent)
 	endpoint, hasEndpoint := c.endpoint(agent)
 	switch {
+	case !found && SignInTerms[agent] != "":
+		return Result{Agent: agent, OK: true, Message: fmt.Sprintf("no %s is set, so it uses the sign-in stored in the repository's project (`codeflower-gardener login`), which the agent can read; %s", Credentials[agent][0].Variable, SignInTerms[agent])}
 	case !found && hasEndpoint && endpoint.BaseURL != "":
 		return Result{Agent: agent, OK: true, Message: fmt.Sprintf("no %s is set, so it calls %s without a key", EndpointCredentials[agent].Variable, endpoint.BaseURL)}
 	case !found:
@@ -211,6 +224,8 @@ func (c *Checker) probe(ctx context.Context, agent string, credential Credential
 		request.Header.Set("anthropic-version", "2023-06-01")
 	case header != "":
 		request.Header.Set("Authorization", "Bearer "+value)
+	case agent == "antigravity":
+		request.Header.Set("x-goog-api-key", value)
 	case agent == "claude" && credential.Kind == "api_key":
 		request.Header.Set("x-api-key", value)
 		request.Header.Set("anthropic-version", "2023-06-01")

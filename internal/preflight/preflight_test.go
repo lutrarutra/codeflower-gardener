@@ -14,6 +14,9 @@ func provider(t *testing.T, good string) *httptest.Server {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		key := r.Header.Get("x-api-key")
 		if key == "" {
+			key = r.Header.Get("x-goog-api-key")
+		}
+		if key == "" {
 			key = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 		}
 		switch key {
@@ -32,7 +35,7 @@ func provider(t *testing.T, good string) *httptest.Server {
 func checker(server *httptest.Server, env map[string]string) *Checker {
 	return &Checker{
 		Getenv:    func(name string) string { return env[name] },
-		Endpoints: map[string]string{"claude": server.URL, "codex": server.URL, "dsh": server.URL},
+		Endpoints: map[string]string{"claude": server.URL, "codex": server.URL, "dsh": server.URL, "antigravity": server.URL},
 	}
 }
 
@@ -55,6 +58,10 @@ func TestCheck(t *testing.T) {
 		{"codex", map[string]string{"OPENAI_API_KEY": "good", "CODEX_API_KEY": "bad"}, true, "OPENAI_API_KEY works"},
 		{"dsh", map[string]string{"DEEPSEEK_API_KEY": "bad"}, false, "rejected"},
 		{"opencode", map[string]string{"OPENAI_API_KEY": "good"}, true, "sign-in stored in the repository's project"},
+		// Antigravity's sign-in works, with a note on Google's terms; its key goes in Google's header.
+		{"antigravity", nil, true, "likely against Google's terms"},
+		{"antigravity", map[string]string{"GEMINI_API_KEY": "good"}, true, "GEMINI_API_KEY works"},
+		{"antigravity", map[string]string{"GEMINI_API_KEY": "bad"}, false, "rejected"},
 	}
 	for _, c := range cases {
 		result := checker(server, c.env).Check(ctx, c.agent)
@@ -109,5 +116,18 @@ func TestCheckFollowsServeYmlsEndpoints(t *testing.T) {
 	delete(env, "DSH_ENDPOINT_API_KEY")
 	if result := c.Check(ctx, "dsh"); !result.OK || !strings.Contains(result.Message, "without a key") {
 		t.Fatalf("dsh: %+v", result)
+	}
+}
+
+func TestAntigravitysKeyIsKeptOutsideAndPassedOn(t *testing.T) {
+	if !(&Checker{}).KeptOutsideSandbox("antigravity") {
+		t.Fatal("Antigravity's key is kept outside the sandbox")
+	}
+	found := false
+	for _, name := range Variables() {
+		found = found || name == "GEMINI_API_KEY"
+	}
+	if !found {
+		t.Fatalf("GEMINI_API_KEY is not among the credential variables: %v", Variables())
 	}
 }

@@ -20,8 +20,8 @@ App's webhooks and runs coding agents in the [code flower](https://docs.codeflow
 
 Every issue and every scheduled run is a chat in the repository's code flower project
 (`gardener-OWNER-NAME`). You can open it in VS Code or `codeflower client` to read along or take
-over. The agent is Claude Code, Codex, DeepSeek's dsh or OpenCode, with your API key, your
-subscription, or a model on an OpenAI-compatible endpoint of your own.
+over. The agent is Claude Code, Codex, DeepSeek's dsh, OpenCode or Antigravity, with your API key,
+your subscription, or a model on an OpenAI-compatible endpoint of your own.
 
 ## Set up
 
@@ -75,6 +75,11 @@ It does the following:
      | `dsh` | `DEEPSEEK_API_KEY` | [platform.deepseek.com](https://platform.deepseek.com) |
      | `dsh` on an endpoint of your own | `DSH_ENDPOINT_API_KEY` | the endpoint (it may take none) |
      | `opencode` | `OPENCODE_PROVIDER_API_KEY` | the provider you choose |
+     | `antigravity` | `GEMINI_API_KEY` | [aistudio.google.com](https://aistudio.google.com/app/api-keys) |
+
+     For Antigravity, use this key. Its Google sign-in in the project (`login`) also works, but is
+     likely against Google's terms: they forbid sharing one person's entitlements with others,
+     which a gardener answering other people's issues does. `init`, `login` and `doctor` say so.
 
      For dsh, `init` first asks whether the key is DeepSeek's or for an OpenAI-compatible endpoint
      of your own (vLLM, Open WebUI, LiteLLM: its URL and, optionally, its models). For OpenCode it
