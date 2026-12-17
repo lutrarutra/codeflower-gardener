@@ -40,6 +40,10 @@ type Config struct {
 	// ProjectsDir holds the code flower projects, one per repository
 	// (gardener-OWNER-NAME); codeflower's own default when empty.
 	ProjectsDir string `yaml:"projects_dir,omitempty"`
+	// AgentsDir holds the agents codeflower installs for the runs (its
+	// agents_dir); codeflower's own default (~/codeflower/agents), shared with
+	// your own sandboxes, when empty.
+	AgentsDir string `yaml:"agents_dir,omitempty"`
 	// Codeflower is the codeflower command.
 	Codeflower string `yaml:"codeflower,omitempty"`
 	// CheckImage is the image tasks' check commands run in; the newest
@@ -48,8 +52,8 @@ type Config struct {
 	// Repos are the repositories served, OWNER/NAME.
 	Repos []string `yaml:"repos"`
 	// Agents say what an agent's key in secrets.env is for, where it is not
-	// the agent's one provider: OpenCode's provider, or an endpoint of your
-	// own (base_url) for dsh or OpenCode. Here, and never in a repository's
+	// the agent's one provider: OpenCode's or Copilot's provider, or an
+	// endpoint of your own (base_url) for dsh, OpenCode or Copilot. Here, and never in a repository's
 	// config, where a change could send the key to another server.
 	Agents map[string]Endpoint `yaml:"agents,omitempty"`
 
@@ -61,8 +65,8 @@ type Config struct {
 // Endpoint is what an agent's key is for, as code flower's config takes it
 // (agents.<id>.provider, base_url and models).
 type Endpoint struct {
-	// Provider is one of OpenCode's providers (openrouter, anthropic, …), or
-	// a name of your own with BaseURL.
+	// Provider is one of OpenCode's providers (openrouter, anthropic, …) or
+	// Copilot's (CopilotProviders), or a name of your own with BaseURL.
 	Provider string `yaml:"provider,omitempty"`
 	// BaseURL is an OpenAI-compatible endpoint, such as https://llm.example.org/v1.
 	BaseURL string `yaml:"base_url,omitempty"`
@@ -74,8 +78,12 @@ type Endpoint struct {
 // (base_url), and a provider (provider), as code flower's agent
 // descriptors say.
 func TakesEndpoint(agent string) (baseURL, provider bool) {
-	return agent == "dsh" || agent == "opencode", agent == "opencode"
+	return agent == "dsh" || agent == "opencode" || agent == "copilot", agent == "opencode" || agent == "copilot"
 }
+
+// CopilotProviders are the providers Copilot takes without base_url (those of
+// the key proxy in Copilot's descriptor in codeflower-sandbox).
+var CopilotProviders = []string{"openai", "anthropic", "openrouter"}
 
 var providerPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
 
@@ -93,12 +101,14 @@ func checkEndpoint(agent string, endpoint Endpoint) []string {
 	baseURL, provider := TakesEndpoint(agent)
 	where := "agents." + agent
 	if !baseURL && !provider {
-		return []string{fmt.Sprintf("%s: only dsh and opencode take a provider or endpoint", where)}
+		return []string{fmt.Sprintf("%s: only dsh, opencode and copilot take a provider or endpoint", where)}
 	}
 	if endpoint.Provider != "" && !provider {
 		problems = append(problems, fmt.Sprintf("%s.provider: %s has one provider", where, agent))
 	} else if endpoint.Provider != "" && !providerPattern.MatchString(endpoint.Provider) {
 		problems = append(problems, fmt.Sprintf("%s.provider: %q is not a provider name", where, endpoint.Provider))
+	} else if agent == "copilot" && endpoint.Provider != "" && endpoint.BaseURL == "" && !slices.Contains(CopilotProviders, endpoint.Provider) {
+		problems = append(problems, fmt.Sprintf("%s.provider: Copilot knows %s; another provider needs its base_url", where, strings.Join(CopilotProviders, ", ")))
 	}
 	if endpoint.BaseURL != "" {
 		u, err := url.Parse(endpoint.BaseURL)
@@ -109,7 +119,8 @@ func checkEndpoint(agent string, endpoint Endpoint) []string {
 	if endpoint.Provider == "" && endpoint.BaseURL == "" {
 		problems = append(problems, fmt.Sprintf("%s: give provider or base_url", where))
 	}
-	if len(endpoint.Models) > 0 && endpoint.BaseURL == "" {
+	// Copilot offers a provider's models only as listed, and starts on the first.
+	if len(endpoint.Models) > 0 && endpoint.BaseURL == "" && !(agent == "copilot" && endpoint.Provider != "") {
 		problems = append(problems, fmt.Sprintf("%s.models: only with base_url", where))
 	}
 	for _, model := range endpoint.Models {
@@ -321,6 +332,9 @@ func (c *Config) ProjectsDirectory() string {
 	}
 	return c.resolve(c.ProjectsDir)
 }
+
+// AgentsDirectory is AgentsDir resolved, or empty for codeflower's default.
+func (c *Config) AgentsDirectory() string { return c.resolve(c.AgentsDir) }
 
 // CodeflowerCommand is Codeflower or "codeflower".
 func (c *Config) CodeflowerCommand() string {

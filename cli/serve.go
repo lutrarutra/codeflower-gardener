@@ -9,6 +9,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -67,6 +69,39 @@ func (h *host) checker() *preflight.Checker {
 	return &preflight.Checker{Getenv: h.secret, AgentEndpoints: h.config.Agents}
 }
 
+// runner runs the agents with codeflower, as serve.yml says.
+func (h *host) runner() *agentrun.Runner {
+	return &agentrun.Runner{Codeflower: h.config.CodeflowerCommand(), Engine: h.config.EngineName(), Secrets: h.secret, CheckImage: h.config.CheckImage, Endpoints: h.config.Agents, AgentsDir: h.config.AgentsDirectory()}
+}
+
+// servedAgents are the agents the served repositories' configs run, read
+// from their default branches; a repository whose config cannot be read is
+// left out (doctor names it).
+func (h *host) servedAgents(ctx context.Context) []string {
+	var agents []string
+	for _, repo := range h.config.Repos {
+		api := h.repoAPI(repo)
+		repository, err := api.Repository(ctx)
+		if err != nil {
+			continue
+		}
+		data, err := api.File(ctx, config.Path, repository.DefaultBranch)
+		if err != nil {
+			continue
+		}
+		cfg, err := config.Parse(data)
+		if err != nil {
+			continue
+		}
+		for _, agent := range repositoryAgents(cfg) {
+			if !slices.Contains(agents, agent) {
+				agents = append(agents, agent)
+			}
+		}
+	}
+	return agents
+}
+
 // repoAPI is a repository's client, as planning and the worker use it.
 func (h *host) repoAPI(repo string) *github.Client { return h.app.Repo(repo) }
 
@@ -116,8 +151,15 @@ back).`,
 				botID = user.ID
 			}
 			store := &chats.Store{Root: h.config.StateDirectory()}
-			runner := &agentrun.Runner{Codeflower: h.config.CodeflowerCommand(), Engine: h.config.EngineName(), Secrets: h.secret, CheckImage: h.config.CheckImage, Endpoints: h.config.Agents}
+			runner := h.runner()
 			out := command.ErrOrStderr()
+			// The served repositories' agents, installed meanwhile: runs
+			// that start before this ends wait for the same download.
+			go func() {
+				if err := runner.InstallAgents(ctx, h.servedAgents(ctx), out); err != nil && ctx.Err() == nil {
+					fmt.Fprintf(out, "installing the agents: %v\n", err)
+				}
+			}()
 			w := &worker.Worker{
 				Store: store, Runner: runner,
 				GitHub:      func(repo string) worker.API { return h.repoAPI(repo) },
@@ -259,8 +301,10 @@ func signInAgent(ctx context.Context, config *hostconfig.Config, repo, agent str
 	if !contains(knownAgents(), agent) {
 		return fmt.Errorf("agent %q: choose one of %s", agent, strings.Join(knownAgents(), ", "))
 	}
-	if terms := preflight.SignInTerms[agent]; terms != "" {
+	if terms := preflight.SignInTerms[agent]; terms != "" && preflight.Credentials[agent][0].Kind == "api_key" {
 		fmt.Fprintf(out, "Note: %s. %s in secrets.env takes its place.\n", terms, preflight.Credentials[agent][0].Variable)
+	} else if terms != "" {
+		fmt.Fprintf(out, "Note: %s.\n", terms)
 	}
 	project := config.ProjectDirectory(config.Canonical(repo))
 	if err := os.MkdirAll(project, 0o700); err != nil {
@@ -292,6 +336,7 @@ var signInHints = map[string]string{
 	"opencode": "type /connect and choose a provider",
 	// Its terms page comes first, with the box that lets Google use your data ticked.
 	"antigravity": "it asks on its first start: its terms page, where you can untick data use, then Google's sign-in, whose code you paste back",
+	"copilot":     "type /login, open the link it shows and enter its code, with the GitHub account whose Copilot plan the gardener uses",
 }
 
 func doctorCommand(path func() (string, error)) *cobra.Command {
@@ -415,6 +460,14 @@ func doctor(ctx context.Context, path func() (string, error), out io.Writer) err
 			warn("%s", warning)
 		}
 	}
+	if agents := h.servedAgents(ctx); len(agents) > 0 && problems == 0 {
+		fmt.Fprintf(out, "\nInstalling %s (codeflower agents install)\n", strings.Join(agents, ", "))
+		if err := h.runner().InstallAgents(ctx, agents, out); err != nil {
+			bad("%v", err)
+		} else {
+			ok("%s installed", strings.Join(agents, ", "))
+		}
+	}
 	if problems > 0 {
 		return fmt.Errorf("%d problem(s)", problems)
 	}
@@ -446,15 +499,16 @@ func credentialWarnings(ctx context.Context, api *github.Client, checker *prefli
 		signIn := projectSignIn(project, agent)
 		credential, _, keyed := checker.Choose(agent)
 		switch {
-		case keyed && signIn != "" && !checker.Readable(agent, credential):
+		// Copilot uses both: the sign-in for GitHub's models, the key for the provider's.
+		case keyed && signIn != "" && !checker.Readable(agent, credential) && agent != "copilot":
 			warnings = append(warnings, fmt.Sprintf("%s: the sign-in in %s takes the place of %s, and the agent can read it; remove that file to use the key, which code flower keeps outside the sandbox", agent, signIn, credential.Variable))
 		case !repository.Private && keyed && checker.Readable(agent, credential):
 			warnings = append(warnings, fmt.Sprintf("%s: %s is in the sandbox, where the agent can read it, and anyone can write issues here: a prompt injection could make the agent send it out. An API key with a spending limit is safer", agent, credential.Variable))
 		case !repository.Private && !keyed:
 			warnings = append(warnings, fmt.Sprintf("%s: the sign-in is stored in the project with a refresh token, where the agent can read it, and anyone can write issues here: a prompt injection could make the agent send it out. An API key with a spending limit is safer", agent))
 		}
-		if terms := preflight.SignInTerms[agent]; terms != "" && (!keyed || signIn != "") {
-			warnings = append(warnings, fmt.Sprintf("%s: %s", agent, terms))
+		if preflight.TermsApply(agent, credential, keyed, signIn != "") {
+			warnings = append(warnings, fmt.Sprintf("%s: %s", agent, preflight.SignInTerms[agent]))
 		}
 	}
 	return warnings
@@ -493,6 +547,20 @@ func projectSignIn(project, agent string) string {
 		if _, err := os.Stat(path); err == nil {
 			return path
 		}
+	case "copilot":
+		// `copilot login` saves the accounts it signed in with here.
+		path := filepath.Join(project, "harness", "copilot", "config.json")
+		data, err := os.ReadFile(path)
+		var config struct {
+			LoggedInUsers []json.RawMessage `json:"loggedInUsers"`
+			LastLoggedIn  json.RawMessage   `json:"lastLoggedInUser"`
+		}
+		// It starts with `//` comment lines, so it is not plain JSON.
+		data = copilotComment.ReplaceAll(data, nil)
+		if err == nil && json.Unmarshal(data, &config) == nil &&
+			(len(config.LoggedInUsers) > 0 || len(config.LastLoggedIn) > 0 && string(config.LastLoggedIn) != "null") {
+			return path
+		}
 	case "codex":
 		path := filepath.Join(project, "harness", "codex", "auth.json")
 		data, err := os.ReadFile(path)
@@ -505,6 +573,9 @@ func projectSignIn(project, agent string) string {
 	}
 	return ""
 }
+
+// copilotComment matches a whole-line `//` comment in Copilot's config.json.
+var copilotComment = regexp.MustCompile(`(?m)^[ \t]*//.*$`)
 
 // triggerWarning warns when a repository's own trigger is someone's GitHub
 // account: every mention would notify them. The default trigger's name is

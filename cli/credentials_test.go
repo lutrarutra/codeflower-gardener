@@ -97,3 +97,20 @@ func TestACodexSignInIsItsTokens(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+func TestACopilotSignInIsReadThroughItsComments(t *testing.T) {
+	project := t.TempDir()
+	home := filepath.Join(project, "harness", "copilot")
+	os.MkdirAll(home, 0o700)
+	file := filepath.Join(home, "config.json")
+	// As `copilot login` writes it: comment lines, then JSON.
+	head := "// User settings belong in settings.json.\n// This file is managed automatically.\n"
+	os.WriteFile(file, []byte(head+`{"firstLaunchAt":"2026-03-11T00:00:00.000Z"}`), 0o600)
+	if got := projectSignIn(project, "copilot"); got != "" {
+		t.Fatalf("no account is no sign-in: %q", got)
+	}
+	os.WriteFile(file, []byte(head+`{"loggedInUsers":[{"host":"https://github.com","login":"someone"}]}`), 0o600)
+	if got := projectSignIn(project, "copilot"); got != file {
+		t.Fatalf("got %q", got)
+	}
+}

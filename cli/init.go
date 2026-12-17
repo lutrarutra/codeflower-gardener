@@ -76,6 +76,7 @@ var agentDetails = map[string]string{
 	"dsh":         "DeepSeek's dsh, or an OpenAI-compatible endpoint of your own",
 	"opencode":    "OpenCode: OpenRouter, Anthropic, OpenAI, an endpoint of your own, …",
 	"antigravity": "Antigravity (Google's Gemini), with a Gemini API key",
+	"copilot":     "GitHub Copilot: a machine account's GitHub token, or OpenAI, Anthropic, OpenRouter or an endpoint of your own",
 }
 
 // knownAgents are config.Agents, for code where config names serve.yml.
@@ -324,6 +325,8 @@ var keySources = map[string]string{
 	"codex":       "platform.openai.com",
 	"dsh":         "platform.deepseek.com",
 	"antigravity": "aistudio.google.com",
+	// Fine-grained, with only the Copilot Requests permission.
+	"copilot": "github.com/settings/personal-access-tokens/new (fine-grained, Copilot Requests)",
 }
 
 // providerKeySources are where OpenCode's providers that code flower keeps
@@ -338,17 +341,26 @@ var providerKeySources = map[string]string{
 
 // askEndpoint asks what the key of an agent without one provider is for:
 // dsh's DeepSeek or an endpoint of the user's own, OpenCode's provider or an
-// endpoint of the user's own, and sets host.Agents. signIn: OpenCode is to
-// use a sign-in in the project instead.
+// endpoint of the user's own, Copilot's GitHub token (none in host.Agents),
+// provider or endpoint of the user's own, and sets host.Agents. signIn:
+// OpenCode is to use a sign-in in the project instead.
 func askEndpoint(agent string, host *hostconfig.Config, p *prompter) (signIn bool, err error) {
 	own := option{Key: "e", Label: "An OpenAI-compatible endpoint of your own",
 		Detail: "vLLM, Open WebUI, LiteLLM, …: its URL, such as https://llm.example.org/v1"}
 	var options []option
 	var providers []string
-	if agent == "dsh" {
+	switch agent {
+	case "dsh":
 		options = []option{{Key: "d", Label: "DeepSeek", Detail: "an API key from " + keySources["dsh"]}}
 		providers = []string{""}
-	} else {
+	case "copilot":
+		options = []option{{Key: "g", Label: "GitHub", Detail: "a Copilot plan, by a GitHub token or a sign-in; " + preflight.SignInTerms["copilot"]}}
+		providers = []string{""}
+		for _, provider := range hostconfig.CopilotProviders {
+			options = append(options, option{Key: provider, Label: provider, Detail: "an API key from " + providerKeySources[provider]})
+			providers = append(providers, provider)
+		}
+	default:
 		for _, provider := range []string{"openrouter", "anthropic", "openai", "deepseek", "opencode"} {
 			options = append(options, option{Key: provider, Label: provider, Detail: "an API key from " + providerKeySources[provider]})
 			providers = append(providers, provider)
@@ -428,7 +440,11 @@ func askCredential(ctx context.Context, agent string, host *hostconfig.Config, p
 	if described.KeptOutsideSandbox(agent) {
 		keyDetail = "recommended: " + source + ", with a spending limit; code flower keeps it outside the sandbox"
 	}
-	options := []option{{Key: "k", Label: "API key (" + credentials[0].Variable + ")", Detail: keyDetail}}
+	keyLabel := "API key"
+	if credentials[0].Kind == "oauth_token" {
+		keyLabel = "GitHub token"
+	}
+	options := []option{{Key: "k", Label: keyLabel + " (" + credentials[0].Variable + ")", Detail: keyDetail}}
 	keys := []preflight.Credential{credentials[0]}
 	if agent == "claude" {
 		options = append(options, option{Key: "t", Label: "Subscription token (" + credentials[1].Variable + ")",

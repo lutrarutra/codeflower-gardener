@@ -148,12 +148,18 @@ func TestAgentEndpoints(t *testing.T) {
 	if c.Agents["opencode"].Provider != "openrouter" || c.Agents["dsh"].Models[0] != "qwen3-coder" {
 		t.Fatalf("%+v", c.Agents)
 	}
+	for _, entry := range []string{"copilot: {provider: openrouter}", "copilot: {provider: openrouter, models: [openrouter/free]}", "copilot: {provider: deepseek, base_url: https://api.deepseek.com/v1}"} {
+		if _, err := Parse([]byte(sample + "agents:\n  " + entry + "\n")); err != nil {
+			t.Errorf("%s: %v", entry, err)
+		}
+	}
 	for entry, want := range map[string]string{
-		"claude: {provider: anthropic}":        "only dsh and opencode",
+		"claude: {provider: anthropic}":        "only dsh, opencode and copilot",
 		"dsh: {provider: deepseek}":            "dsh has one provider",
 		"dsh: {base_url: llm.cluster/v1}":      "not an http(s) URL",
 		"opencode: {}":                         "give provider or base_url",
 		"opencode: {provider: x, models: [a]}": "only with base_url",
+		"copilot: {provider: deepseek}":        "Copilot knows openai, anthropic, openrouter",
 	} {
 		if _, err := Parse([]byte(sample + "agents:\n  " + entry + "\n")); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: %v, want %q", entry, err, want)

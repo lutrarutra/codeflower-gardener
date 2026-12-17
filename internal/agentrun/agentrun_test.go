@@ -1,6 +1,8 @@
 package agentrun
 
 import (
+	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -92,15 +94,52 @@ func TestAllowlist(t *testing.T) {
 }
 
 func TestAppConfigFileGivesTheKeyVariableAndWhatItIsFor(t *testing.T) {
-	data, err := appConfigFile("dsh", appAgent{APIKeyEnv: "DSH_ENDPOINT_API_KEY", BaseURL: "http://llm.cluster:8000/v1", Models: []string{"qwen3-coder"}})
+	data, err := appConfigFile("dsh", appAgent{APIKeyEnv: "DSH_ENDPOINT_API_KEY", BaseURL: "http://llm.cluster:8000/v1", Models: []string{"qwen3-coder"}}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "# Written by codeflower-gardener for its runs.\nagents:\n    dsh:\n        api_key_env: DSH_ENDPOINT_API_KEY\n        base_url: http://llm.cluster:8000/v1\n        models:\n            - qwen3-coder\n"
+	want := "# Written by codeflower-gardener for its runs.\ninstall_agents: [dsh]\nagents:\n    dsh:\n        api_key_env: DSH_ENDPOINT_API_KEY\n        base_url: http://llm.cluster:8000/v1\n        models:\n            - qwen3-coder\n"
 	if string(data) != want {
 		t.Fatalf("got\n%s", data)
 	}
-	if data, _ := appConfigFile("claude", appAgent{}); string(data) != "# Written by codeflower-gardener for its runs.\n" {
+	if data, _ := appConfigFile("claude", appAgent{}, ""); string(data) != "# Written by codeflower-gardener for its runs.\ninstall_agents: [claude]\n" {
 		t.Fatalf("got\n%s", data)
+	}
+	want = "# Written by codeflower-gardener for its runs.\nagents_dir: /srv/agents\ninstall_agents: [codex]\nagents:\n    codex:\n        api_key_env: OPENAI_API_KEY\n"
+	if data, _ := appConfigFile("codex", appAgent{APIKeyEnv: "OPENAI_API_KEY"}, "/srv/agents"); string(data) != want {
+		t.Fatalf("got\n%s", data)
+	}
+	if data, _ := appConfigFile("dsh", appAgent{}, ""); string(data) != "# Written by codeflower-gardener for its runs.\ninstall_agents: [dsh]\n" {
+		t.Fatalf("got\n%s", data)
+	}
+}
+
+func TestInstallAgentsRunsCodeflowerWithTheAgentsFolder(t *testing.T) {
+	dir := t.TempDir()
+	record := filepath.Join(dir, "record")
+	script := filepath.Join(dir, "codeflower")
+	text := "#!/bin/sh\necho \"$@\" > " + record + "\ncat \"$CODEFLOWER_CONFIG/config.yaml\" >> " + record + "\n"
+	if err := os.WriteFile(script, []byte(text), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	x := &Runner{Codeflower: script, Engine: "podman", AgentsDir: "/srv/agents"}
+	if err := x.InstallAgents(context.Background(), nil, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(record); err == nil {
+		t.Fatal("ran codeflower for no agents")
+	}
+	if err := x.InstallAgents(context.Background(), []string{"claude", "dsh", "codex"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(record)
+	if want := "agents install --engine podman claude dsh codex\nagents_dir: /srv/agents\n"; string(data) != want {
+		t.Fatalf("got\n%s", data)
+	}
+	failing := filepath.Join(dir, "failing")
+	os.WriteFile(failing, []byte("#!/bin/sh\necho 'codeflower: no internet' >&2\nexit 1\n"), 0o755)
+	x.Codeflower = failing
+	if err := x.InstallAgents(context.Background(), []string{"codex"}, io.Discard); err == nil || !strings.Contains(err.Error(), "no internet") {
+		t.Fatalf("got %v", err)
 	}
 }

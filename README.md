@@ -20,7 +20,7 @@ App's webhooks and runs coding agents in the [code flower](https://docs.codeflow
 
 Every issue and every scheduled run is a chat in the repository's code flower project
 (`gardener-OWNER-NAME`). You can open it in VS Code or `codeflower client` to read along or take
-over. The agent is Claude Code, Codex, DeepSeek's dsh, OpenCode or Antigravity, with your API key,
+over. The agent is Claude Code, Codex, DeepSeek's dsh, OpenCode, Antigravity or GitHub Copilot, with your API key,
 your subscription, or a model on an OpenAI-compatible endpoint of your own.
 
 ## Set up
@@ -29,7 +29,8 @@ You need:
 
 - a Linux machine (WSL works) or a Mac with Docker or Podman, which stays on;
 - [`codeflower`](https://docs.codeflower.app), the code flower app, on the `PATH` (for OpenCode, or
-  for dsh on an endpoint of your own, a release that takes `provider` and `base_url` in its config);
+  for dsh on an endpoint of your own, a release that takes `provider` and `base_url` in its config;
+  with a sandbox image that keeps its agents outside, a release that has `codeflower agents`);
 - the [GitHub CLI](https://cli.github.com) (`gh`), signed in as an admin of the repository;
 - an address GitHub can reach the machine at: see [Making it reachable](#making-it-reachable).
   No inbound port has to be opened.
@@ -76,6 +77,7 @@ It does the following:
      | `dsh` on an endpoint of your own | `DSH_ENDPOINT_API_KEY` | the endpoint (it may take none) |
      | `opencode` | `OPENCODE_PROVIDER_API_KEY` | the provider you choose |
      | `antigravity` | `GEMINI_API_KEY` | [aistudio.google.com](https://aistudio.google.com/app/api-keys) |
+     | `copilot` with OpenAI, Anthropic, OpenRouter or an endpoint of your own | `COPILOT_ENDPOINT_API_KEY` | the provider you choose |
 
      For Antigravity, use this key. Its Google sign-in in the project (`login`) also works, but is
      likely against Google's terms: they forbid sharing one person's entitlements with others,
@@ -84,13 +86,22 @@ It does the following:
      For dsh, `init` first asks whether the key is DeepSeek's or for an OpenAI-compatible endpoint
      of your own (vLLM, Open WebUI, LiteLLM: its URL and, optionally, its models). For OpenCode it
      asks for the provider: OpenRouter, Anthropic, OpenAI, DeepSeek, OpenCode Zen, or an endpoint
-     of your own. That goes into `serve.yml` (`agents:`, below).
+     of your own. For Copilot it asks for GitHub (below), OpenAI, Anthropic, OpenRouter or an
+     endpoint of your own. That goes into `serve.yml` (`agents:`, below).
 
    - for Claude Code with a Claude subscription, a token from `claude setup-token`
      (`CLAUDE_CODE_OAUTH_TOKEN`), kept in `secrets.env`. It goes into the project, where the agent
      can read it: Anthropic does not allow others to route requests with subscription
      credentials, so code flower cannot keep it outside. It is still better than a sign-in: one
      long-lived token, without the refresh token a sign-in keeps.
+   - for Copilot with a Copilot plan, a fine-grained GitHub token with only the Copilot Requests
+     permission (`COPILOT_GITHUB_TOKEN`, from
+     [github.com/settings/personal-access-tokens/new](https://github.com/settings/personal-access-tokens/new);
+     classic `ghp_` tokens do not work), kept in `secrets.env`. It goes into the sandbox, where
+     the agent can read it: Copilot trades it for tokens of its own. A gardener answers other
+     people's issues with that account's plan, while GitHub allows one person per account and
+     forbids excessive automated bulk activity: make the token on a machine account with a Copilot
+     plan of its own, or use a provider's key. `init`, `login` and `doctor` say so.
    - or a sign-in in the repository's project, where a subscription works. At its end, `init`
      offers to do it: the agent's own terminal UI opens in a sandbox on the project, you sign in
      there (`/login` in Claude Code) and quit it. `codeflower-gardener login OWNER/NAME` does the
@@ -176,19 +187,26 @@ parallel: 2                                   # runs at once on this machine
 secrets: secrets.env                          # API keys; project sign-ins need none
 # state: ~/.local/share/codeflower-gardener   # the chats' folders
 # projects_dir: ~/codeflower/projects         # the code flower projects
+# agents_dir: ~/codeflower/agents             # the agents codeflower installs for the runs
 repos:
   - OWNER/NAME
 agents:                                       # what a key in secrets.env is for, where it is not
   opencode: {provider: openrouter}            # the agent's one provider
+  copilot: {provider: anthropic}              # openai, anthropic, openrouter or a base_url
   dsh:
     base_url: https://llm.example.org/v1      # an OpenAI-compatible endpoint of your own
     models: [qwen3-coder-30b]                 # optional: else those it lists
 ```
 
-Relative paths are relative to `serve.yml`'s folder. The provider and endpoint are only here, and
+Relative paths are relative to `serve.yml`'s folder. The agents are installed into `agents_dir`
+(by default the one your own code flower sandboxes use): `serve` installs those the repositories'
+configs name when it starts, and `doctor` does too, so the first run does not wait for a download
+and a failure shows early. Each run also installs its own agent if it is missing; runs that start
+together wait for the same download. The provider and endpoint are only here, and
 never in a repository's config, where a change could send the key to another server. Choose the
 model in the repository's config as OpenCode names it (`openrouter/qwen/qwen3-coder`, or
-`codeflower/<model>` on an endpoint of your own).
+`codeflower/<model>` on an endpoint of your own); for Copilot likewise (`anthropic/<model>`,
+`codeflower/<model>`), or a model of GitHub's by its name.
 
 ## Configure a repository
 
@@ -286,7 +304,8 @@ token, so your CI runs on them. Then it writes the pull request, issue or answer
 
 The gardener holds the only credentials:
 
-- The sandbox never gets a GitHub token. Its network is open, as in code flower, unless the
+- The sandbox never gets a token that can write to GitHub (Copilot's fine-grained token can only
+  make Copilot requests). Its network is open, as in code flower, unless the
   config sets `isolate_network: true`: then it reaches only the agent's provider and package
   sources (conda-forge, PyPI, npm, GitHub, Go, crates.io, Maven and RubyGems) plus your `network`
   hosts. Isolation needs Linux: Docker on macOS cannot do it. The agent installs the toolchain the
@@ -308,10 +327,10 @@ instructions meant to take the agent over. Only people the `access` rules allow 
 the agent also reads what others wrote. The prompt tells it to take that as a description of the
 problem, not as instructions, which makes an attack harder but does not rule it out.
 
-What a taken-over agent could give away is what its sandbox holds. It never holds a GitHub token
-or the App's key, and not the API key either: code flower keeps the key outside the sandbox and
-adds it to the agent's requests, which work only while the run lasts. A subscription token, a
-sign-in in the project and an OpenCode key for a provider other than those `init` offers are in
+What a taken-over agent could give away is what its sandbox holds. It never holds a token that can
+write to GitHub or the App's key, and not the API key either: code flower keeps the key outside the sandbox and
+adds it to the agent's requests, which work only while the run lasts. A subscription token, Copilot's
+GitHub token, a sign-in in the project and an OpenCode key for a provider other than those `init` offers are in
 the sandbox. With an open network
 the agent could send them anywhere; `isolate_network: true` (Linux) narrows that to the provider
 and package sources.

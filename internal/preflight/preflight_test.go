@@ -131,3 +131,45 @@ func TestAntigravitysKeyIsKeptOutsideAndPassedOn(t *testing.T) {
 		t.Fatalf("GEMINI_API_KEY is not among the credential variables: %v", Variables())
 	}
 }
+
+func TestCopilotsTokenIsReadableAndItsProviderKeyIsNot(t *testing.T) {
+	server := provider(t, "github_pat_good")
+	ctx := context.Background()
+	env := map[string]string{}
+	endpoints := map[string]hostconfig.Endpoint{}
+	c := &Checker{Getenv: func(name string) string { return env[name] }, AgentEndpoints: endpoints,
+		Endpoints: map[string]string{"copilot": server.URL}}
+	// No token: the project's sign-in, with the terms.
+	if result := c.Check(ctx, "copilot"); !result.OK || !strings.Contains(result.Message, "machine account") {
+		t.Fatalf("sign-in: %+v", result)
+	}
+	env["COPILOT_GITHUB_TOKEN"] = "ghp_classic"
+	if result := c.Check(ctx, "copilot"); result.OK || !strings.Contains(result.Message, "fine-grained") {
+		t.Fatalf("classic: %+v", result)
+	}
+	env["COPILOT_GITHUB_TOKEN"] = "github_pat_good"
+	result := c.Check(ctx, "copilot")
+	if !result.OK || !strings.Contains(result.Message, "working GitHub token") || !strings.Contains(result.Message, "machine account") {
+		t.Fatalf("token: %+v", result)
+	}
+	credential, _, _ := c.Choose("copilot")
+	if c.KeptOutsideSandbox("copilot") || !c.Readable("copilot", credential) {
+		t.Fatal("the token is in the sandbox")
+	}
+	env["COPILOT_GITHUB_TOKEN"] = "github_pat_revoked"
+	if result := c.Check(ctx, "copilot"); result.OK {
+		t.Fatalf("revoked: %+v", result)
+	}
+	// A provider's key: kept outside, and no terms note.
+	endpoints["copilot"] = hostconfig.Endpoint{Provider: "openrouter"}
+	env["COPILOT_ENDPOINT_API_KEY"] = "github_pat_good"
+	result = c.Check(ctx, "copilot")
+	credential, _, _ = c.Choose("copilot")
+	if result.Variable != "COPILOT_ENDPOINT_API_KEY" || strings.Contains(result.Message, "machine account") ||
+		!c.KeptOutsideSandbox("copilot") || c.Readable("copilot", credential) {
+		t.Fatalf("provider: %+v", result)
+	}
+	if TermsApply("copilot", credential, true, false) || !TermsApply("copilot", credential, true, true) {
+		t.Fatal("terms apply to a sign-in, not to a provider's key")
+	}
+}

@@ -99,6 +99,9 @@ type Runner struct {
 	// Endpoints are serve.yml's agents: what an agent's key is for, where it
 	// is not the agent's one provider.
 	Endpoints map[string]hostconfig.Endpoint
+	// AgentsDir is where codeflower installs the agents (its agents_dir);
+	// codeflower's default when empty.
+	AgentsDir string
 	// RunCheck replaces running a check in a container (tests).
 	RunCheck func(ctx context.Context, directory, command string, out io.Writer) (string, error)
 	// WrapUp is how long a stopping gardener lets codeflower wrap a run up
@@ -254,7 +257,7 @@ func (x *Runner) Agent(ctx context.Context, a Attempt, resultDir string, log io.
 		agent.APIKeyEnv = credential.Variable
 		env = append(env, credential.Variable+"="+value)
 	}
-	appConfig, configErr := appConfigFile(settings.Agent, agent)
+	appConfig, configErr := appConfigFile(settings.Agent, agent, x.AgentsDir)
 	if configErr != nil {
 		return outcome, configErr
 	}
@@ -358,6 +361,41 @@ func (x *Runner) secret(name string) string {
 	return x.Secrets(name)
 }
 
+// InstallAgents installs the agents with codeflower (codeflower agents
+// install), into AgentsDir, so a repository's first run does not wait for
+// its agent's download, and a failure shows before then. With no agents it
+// does nothing.
+func (x *Runner) InstallAgents(ctx context.Context, agents []string, out io.Writer) error {
+	if len(agents) == 0 {
+		return nil
+	}
+	configDir, err := os.MkdirTemp("", "codeflower-gardener-agents-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(configDir)
+	data, err := yaml.Marshal(appConfig{AgentsDir: x.AgentsDir})
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(configDir, "config.yaml"), data, 0o600); err != nil {
+		return err
+	}
+	args := append([]string{"agents", "install", "--engine", x.engine()}, agents...)
+	command := exec.CommandContext(ctx, x.Codeflower, args...)
+	command.Stdin = nil
+	var stderr tail
+	command.Stdout, command.Stderr = out, io.MultiWriter(out, &stderr)
+	command.Env = append(environment(), "CODEFLOWER_CONFIG="+configDir)
+	if err := command.Run(); err != nil {
+		if len(bytes.TrimSpace(stderr.data)) > 0 {
+			return fmt.Errorf("codeflower %s: %s", strings.Join(args, " "), stderr.lastError())
+		}
+		return fmt.Errorf("codeflower %s: %w", strings.Join(args, " "), err)
+	}
+	return nil
+}
+
 // appAgent is the run's agent in code flower's config.
 type appAgent struct {
 	APIKeyEnv string   `yaml:"api_key_env,omitempty"`
@@ -366,18 +404,26 @@ type appAgent struct {
 	Models    []string `yaml:"models,omitempty"`
 }
 
-// appConfigFile is the config.yaml codeflower reads for a run: the agent's
-// key variable and what it is for, when there is either.
-func appConfigFile(name string, agent appAgent) ([]byte, error) {
-	header := []byte("# Written by codeflower-gardener for its runs.\n")
-	if agent.APIKeyEnv == "" && agent.Provider == "" && agent.BaseURL == "" {
-		return header, nil
+// appConfig is the part of code flower's config the gardener writes.
+type appConfig struct {
+	AgentsDir     string              `yaml:"agents_dir,omitempty"`
+	InstallAgents []string            `yaml:"install_agents,omitempty,flow"`
+	Agents        map[string]appAgent `yaml:"agents,omitempty"`
+}
+
+// appConfigFile is the config.yaml codeflower reads for a run: the run's
+// agent to install, where agents are installed, and the agent's key variable
+// and what it is for, when there is either.
+func appConfigFile(name string, agent appAgent, agentsDir string) ([]byte, error) {
+	config := appConfig{AgentsDir: agentsDir, InstallAgents: []string{name}}
+	if agent.APIKeyEnv != "" || agent.Provider != "" || agent.BaseURL != "" {
+		config.Agents = map[string]appAgent{name: agent}
 	}
-	data, err := yaml.Marshal(map[string]map[string]appAgent{"agents": {name: agent}})
+	data, err := yaml.Marshal(config)
 	if err != nil {
 		return nil, err
 	}
-	return append(header, data...), nil
+	return append([]byte("# Written by codeflower-gardener for its runs.\n"), data...), nil
 }
 
 // environment is the gardener's environment without the agents'

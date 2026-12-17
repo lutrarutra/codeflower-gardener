@@ -30,6 +30,9 @@ var Credentials = map[string][]Credential{
 	"dsh":    {{"DEEPSEEK_API_KEY", "api_key"}},
 	// A Gemini API key from Google AI Studio.
 	"antigravity": {{"GEMINI_API_KEY", "api_key"}},
+	// A fine-grained GitHub token with the Copilot Requests permission:
+	// Copilot trades it for tokens of its own, so it goes into the sandbox.
+	"copilot": {{"COPILOT_GITHUB_TOKEN", "oauth_token"}},
 }
 
 // SignInTerms are the agents whose sign-in in the project a gardener can use
@@ -37,20 +40,33 @@ var Credentials = map[string][]Credential{
 // checks before a run and doctor say so.
 var SignInTerms = map[string]string{
 	"antigravity": "using a personal Antigravity sign-in in a gardener is likely against Google's terms, which forbid sharing one person's entitlements with others, as answering other people's issues does; a Gemini API key is not",
+	"copilot":     "a Copilot sign-in or GitHub token in a gardener answers other people's issues with one person's Copilot plan, and GitHub allows one person per account and forbids excessive automated bulk activity: use a machine account with a Copilot plan of its own, or a provider's key (serve.yml's agents.copilot)",
+}
+
+// TermsApply is whether SignInTerms[agent] is about what the agent will use:
+// a sign-in in the project (signIn), or a credential that stands for one, as
+// Copilot's GitHub token does.
+func TermsApply(agent string, credential Credential, keyed, signIn bool) bool {
+	if SignInTerms[agent] == "" {
+		return false
+	}
+	return !keyed || signIn || agent == "copilot" && credential.Kind == "oauth_token"
 }
 
 // EndpointCredentials are the secrets of an agent whose key is for the
-// provider or endpoint serve.yml names (agents.<id>): OpenCode's provider,
-// or an endpoint of the user's own for dsh or OpenCode.
+// provider or endpoint serve.yml names (agents.<id>): OpenCode's or
+// Copilot's provider, or an endpoint of the user's own for dsh, OpenCode or
+// Copilot.
 var EndpointCredentials = map[string]Credential{
 	"dsh":      {"DSH_ENDPOINT_API_KEY", "api_key"},
 	"opencode": {"OPENCODE_PROVIDER_API_KEY", "api_key"},
+	"copilot":  {"COPILOT_ENDPOINT_API_KEY", "api_key"},
 }
 
 // ProxiedProviders are OpenCode's providers whose keys code flower keeps
 // outside the sandbox (the providers of its key proxy in OpenCode's
-// descriptor in codeflower-sandbox), with the URL that lists their models to
-// check a key, and the header the key goes in.
+// descriptor in codeflower-sandbox; Copilot's are some of them), with the
+// URL that lists their models to check a key, and the header the key goes in.
 var ProxiedProviders = map[string]struct{ ModelList, Header string }{
 	"anthropic":  {"https://api.anthropic.com/v1/models?limit=1", "x-api-key"},
 	"openai":     {"https://api.openai.com/v1/models", "Authorization"},
@@ -62,7 +78,7 @@ var ProxiedProviders = map[string]struct{ ModelList, Header string }{
 // Variables are every credential variable, for passing them on.
 func Variables() []string {
 	var names []string
-	for _, agent := range []string{"claude", "codex", "dsh", "opencode", "antigravity"} {
+	for _, agent := range []string{"claude", "codex", "dsh", "opencode", "antigravity", "copilot"} {
 		for _, credential := range Credentials[agent] {
 			names = append(names, credential.Variable)
 		}
@@ -110,7 +126,7 @@ func (c *Checker) KeptOutsideSandbox(agent string) bool {
 	switch agent {
 	case "claude", "codex", "dsh", "antigravity":
 		return true
-	case "opencode":
+	case "opencode", "copilot":
 		endpoint, _ := c.endpoint(agent)
 		_, proxied := ProxiedProviders[endpoint.Provider]
 		return endpoint.BaseURL != "" || proxied
@@ -130,6 +146,9 @@ var endpoints = map[string]string{
 	"dsh":    "https://api.deepseek.com/models",
 	// Google's key header (x-goog-api-key), as Antigravity sends it.
 	"antigravity": "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1",
+	// The token's account: whether the token works, not whether its account
+	// has a Copilot plan.
+	"copilot": "https://api.github.com/user",
 }
 
 // Result is the outcome for one agent.
@@ -159,17 +178,22 @@ func (c *Checker) Check(ctx context.Context, agent string) Result {
 	credential, value, found := c.Choose(agent)
 	endpoint, hasEndpoint := c.endpoint(agent)
 	switch {
-	case !found && SignInTerms[agent] != "":
-		return Result{Agent: agent, OK: true, Message: fmt.Sprintf("no %s is set, so it uses the sign-in stored in the repository's project (`codeflower-gardener login`), which the agent can read; %s", Credentials[agent][0].Variable, SignInTerms[agent])}
 	case !found && hasEndpoint && endpoint.BaseURL != "":
 		return Result{Agent: agent, OK: true, Message: fmt.Sprintf("no %s is set, so it calls %s without a key", EndpointCredentials[agent].Variable, endpoint.BaseURL)}
+	case !found && SignInTerms[agent] != "":
+		return Result{Agent: agent, OK: true, Message: fmt.Sprintf("no %s is set, so it uses the sign-in stored in the repository's project (`codeflower-gardener login`), which the agent can read; %s", c.Credentials(agent)[0].Variable, SignInTerms[agent])}
 	case !found:
 		return Result{Agent: agent, OK: true, Message: "no API key is set, so it uses the sign-in stored in the repository's project (`codeflower-gardener login`), which the agent can read"}
 	}
 	result := Result{Agent: agent, Variable: credential.Variable, OK: true}
-	if credential.Kind == "oauth_token" && !strings.HasPrefix(value, "sk-ant-oat") {
+	if agent == "claude" && credential.Kind == "oauth_token" && !strings.HasPrefix(value, "sk-ant-oat") {
 		result.OK = false
 		result.Message = fmt.Sprintf("%s does not look like a token from `claude setup-token` (it should start with sk-ant-oat)", credential.Variable)
+		return result
+	}
+	if agent == "copilot" && credential.Kind == "oauth_token" && strings.HasPrefix(value, "ghp_") {
+		result.OK = false
+		result.Message = fmt.Sprintf("%s is a classic GitHub token, which Copilot does not take: make a fine-grained one with the Copilot Requests permission", credential.Variable)
 		return result
 	}
 	status, err := c.probe(ctx, agent, credential, value)
@@ -178,9 +202,11 @@ func (c *Checker) Check(ctx context.Context, agent string) Result {
 		result.Message = fmt.Sprintf("%s is set; keys for %s are not checked before a run", credential.Variable, endpoint.Provider)
 	case err != nil:
 		result.Message = fmt.Sprintf("%s is set; it could not be verified (%v)", credential.Variable, err)
+	case status == http.StatusOK && agent == "copilot" && credential.Kind == "oauth_token":
+		result.Message = fmt.Sprintf("%s is a working GitHub token; whether its account has Copilot, the run will tell", credential.Variable)
 	case status == http.StatusOK:
 		result.Message = fmt.Sprintf("%s works", credential.Variable)
-	case credential.Kind == "oauth_token":
+	case credential.Kind == "oauth_token" && agent == "claude":
 		// The model list may not take subscription tokens; the run will tell.
 		result.Message = fmt.Sprintf("%s is set; the provider did not confirm it (%d), so the run will tell", credential.Variable, status)
 	case status == http.StatusUnauthorized || status == http.StatusForbidden:
@@ -188,6 +214,9 @@ func (c *Checker) Check(ctx context.Context, agent string) Result {
 		result.Message = fmt.Sprintf("%s was rejected by the provider (%d): it is wrong, revoked or expired", credential.Variable, status)
 	default:
 		result.Message = fmt.Sprintf("%s is set; the provider answered %d, so it could not be verified", credential.Variable, status)
+	}
+	if result.OK && TermsApply(agent, credential, true, false) {
+		result.Message += "; " + SignInTerms[agent]
 	}
 	return result
 }
