@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -41,6 +42,7 @@ var Credentials = map[string][]Credential{
 var SignInTerms = map[string]string{
 	"antigravity": "using a personal Antigravity sign-in in a gardener is likely against Google's terms, which forbid sharing one person's entitlements with others, as answering other people's issues does; a Gemini API key is not",
 	"copilot":     "a Copilot sign-in or GitHub token in a gardener answers other people's issues with one person's Copilot plan, and GitHub allows one person per account and forbids excessive automated bulk activity: use a machine account with a Copilot plan of its own, or a provider's key (serve.yml's agents.copilot)",
+	"pi":          "an account signed in with pi's /login (ChatGPT, Copilot, Google, xAI and others) answers other people's issues with one person's subscription, which its provider's terms may not allow: check them, or use a provider's API key (serve.yml's agents.pi)",
 }
 
 // TermsApply is whether SignInTerms[agent] is about what the agent will use:
@@ -55,12 +57,13 @@ func TermsApply(agent string, credential Credential, keyed, signIn bool) bool {
 
 // EndpointCredentials are the secrets of an agent whose key is for the
 // provider or endpoint serve.yml names (agents.<id>): OpenCode's or
-// Copilot's provider, or an endpoint of the user's own for dsh, OpenCode or
-// Copilot.
+// Copilot's or Pi's provider, or an endpoint of the user's own for dsh,
+// OpenCode, Copilot or Pi.
 var EndpointCredentials = map[string]Credential{
 	"dsh":      {"DSH_ENDPOINT_API_KEY", "api_key"},
 	"opencode": {"OPENCODE_PROVIDER_API_KEY", "api_key"},
 	"copilot":  {"COPILOT_ENDPOINT_API_KEY", "api_key"},
+	"pi":       {"PI_PROVIDER_API_KEY", "api_key"},
 }
 
 // ProxiedProviders are OpenCode's providers whose keys code flower keeps
@@ -75,10 +78,13 @@ var ProxiedProviders = map[string]struct{ ModelList, Header string }{
 	"opencode":   {"https://opencode.ai/zen/v1/models", "Authorization"},
 }
 
+// geminiModels checks a Gemini API key, for Pi's provider google.
+var geminiModels = struct{ ModelList, Header string }{"https://generativelanguage.googleapis.com/v1beta/models?pageSize=1", "x-goog-api-key"}
+
 // Variables are every credential variable, for passing them on.
 func Variables() []string {
 	var names []string
-	for _, agent := range []string{"claude", "codex", "dsh", "opencode", "antigravity", "copilot"} {
+	for _, agent := range []string{"claude", "codex", "dsh", "opencode", "antigravity", "copilot", "pi"} {
 		for _, credential := range Credentials[agent] {
 			names = append(names, credential.Variable)
 		}
@@ -130,6 +136,9 @@ func (c *Checker) KeptOutsideSandbox(agent string) bool {
 		endpoint, _ := c.endpoint(agent)
 		_, proxied := ProxiedProviders[endpoint.Provider]
 		return endpoint.BaseURL != "" || proxied
+	case "pi":
+		endpoint, _ := c.endpoint(agent)
+		return endpoint.BaseURL != "" || slices.Contains(hostconfig.PiProviders, endpoint.Provider)
 	}
 	return false
 }
@@ -181,7 +190,12 @@ func (c *Checker) Check(ctx context.Context, agent string) Result {
 	case !found && hasEndpoint && endpoint.BaseURL != "":
 		return Result{Agent: agent, OK: true, Message: fmt.Sprintf("no %s is set, so it calls %s without a key", EndpointCredentials[agent].Variable, endpoint.BaseURL)}
 	case !found && SignInTerms[agent] != "":
-		return Result{Agent: agent, OK: true, Message: fmt.Sprintf("no %s is set, so it uses the sign-in stored in the repository's project (`codeflower-gardener login`), which the agent can read; %s", c.Credentials(agent)[0].Variable, SignInTerms[agent])}
+		// Pi without a provider in serve.yml has no key variable.
+		what := "API key"
+		if credentials := c.Credentials(agent); len(credentials) > 0 {
+			what = credentials[0].Variable
+		}
+		return Result{Agent: agent, OK: true, Message: fmt.Sprintf("no %s is set, so it uses the sign-in stored in the repository's project (`codeflower-gardener login`), which the agent can read; %s", what, SignInTerms[agent])}
 	case !found:
 		return Result{Agent: agent, OK: true, Message: "no API key is set, so it uses the sign-in stored in the repository's project (`codeflower-gardener login`), which the agent can read"}
 	}
@@ -229,6 +243,9 @@ func (c *Checker) probe(ctx context.Context, agent string, credential Credential
 	if endpoint, ok := c.endpoint(agent); ok {
 		// The endpoint's own model list, or that of OpenCode's provider.
 		provider, known := ProxiedProviders[endpoint.Provider]
+		if agent == "pi" && endpoint.Provider == "google" {
+			provider, known = geminiModels, true
+		}
 		switch {
 		case endpoint.BaseURL != "":
 			url, header = strings.TrimRight(endpoint.BaseURL, "/")+"/models", "Authorization"
@@ -248,6 +265,8 @@ func (c *Checker) probe(ctx context.Context, agent string, credential Credential
 		return 0, err
 	}
 	switch {
+	case header == "x-goog-api-key":
+		request.Header.Set("x-goog-api-key", value)
 	case header == "x-api-key":
 		request.Header.Set("x-api-key", value)
 		request.Header.Set("anthropic-version", "2023-06-01")

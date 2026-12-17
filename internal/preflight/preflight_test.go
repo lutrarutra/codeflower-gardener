@@ -173,3 +173,39 @@ func TestCopilotsTokenIsReadableAndItsProviderKeyIsNot(t *testing.T) {
 		t.Fatal("terms apply to a sign-in, not to a provider's key")
 	}
 }
+
+// Pi: a key only for the provider serve.yml names, kept outside the sandbox;
+// without one, the project's sign-in, with the terms of an account.
+func TestPisKeyIsForServeYmlsProvider(t *testing.T) {
+	server := provider(t, "good")
+	ctx := context.Background()
+	env := map[string]string{}
+	endpoints := map[string]hostconfig.Endpoint{}
+	c := &Checker{Getenv: func(name string) string { return env[name] }, AgentEndpoints: endpoints,
+		Endpoints: map[string]string{"pi": server.URL}}
+	if result := c.Check(ctx, "pi"); !result.OK || !strings.Contains(result.Message, "/login") {
+		t.Fatalf("sign-in: %+v", result)
+	}
+	if !TermsApply("pi", Credential{}, false, true) {
+		t.Fatal("terms apply to a sign-in")
+	}
+	endpoints["pi"] = hostconfig.Endpoint{Provider: "google"}
+	env["PI_PROVIDER_API_KEY"] = "good"
+	result := c.Check(ctx, "pi")
+	credential, _, _ := c.Choose("pi")
+	if !result.OK || result.Variable != "PI_PROVIDER_API_KEY" || !strings.HasSuffix(result.Message, "works") ||
+		!c.KeptOutsideSandbox("pi") || c.Readable("pi", credential) || TermsApply("pi", credential, true, false) {
+		t.Fatalf("provider: %+v", result)
+	}
+	env["PI_PROVIDER_API_KEY"] = "bad"
+	if result := c.Check(ctx, "pi"); result.OK {
+		t.Fatalf("rejected: %+v", result)
+	}
+	found := false
+	for _, name := range Variables() {
+		found = found || name == "PI_PROVIDER_API_KEY"
+	}
+	if !found {
+		t.Fatalf("PI_PROVIDER_API_KEY is not among the credential variables: %v", Variables())
+	}
+}

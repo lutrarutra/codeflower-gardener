@@ -24,8 +24,10 @@ const Path = ".github/codeflower-gardener.yml"
 // serve.yml names (agents.opencode), else it uses the project's sign-in.
 // Antigravity's sign-in is likely against Google's terms here
 // (preflight.SignInTerms): a Gemini API key is not. Copilot's key is a
-// GitHub token, or for the provider or endpoint serve.yml names.
-var Agents = []string{"claude", "codex", "dsh", "opencode", "antigravity", "copilot"}
+// GitHub token, or for the provider or endpoint serve.yml names. Pi's is
+// for the provider or endpoint serve.yml names, else it uses the project's
+// sign-in (a key or an account added with pi's /login).
+var Agents = []string{"claude", "codex", "dsh", "opencode", "antigravity", "copilot", "pi"}
 
 // Permissions are the repository roles access may require, lowest first.
 // Read is left out: on a public repository everyone has it.

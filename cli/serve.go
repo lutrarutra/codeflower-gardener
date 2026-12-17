@@ -337,6 +337,7 @@ var signInHints = map[string]string{
 	// Its terms page comes first, with the box that lets Google use your data ticked.
 	"antigravity": "it asks on its first start: its terms page, where you can untick data use, then Google's sign-in, whose code you paste back",
 	"copilot":     "type /login, open the link it shows and enter its code, with the GitHub account whose Copilot plan the gardener uses",
+	"pi":          "type /login and add a provider's API key (or sign in with an account, whose terms may not allow a gardener)",
 }
 
 func doctorCommand(path func() (string, error)) *cobra.Command {
@@ -559,6 +560,14 @@ func projectSignIn(project, agent string) string {
 		data = copilotComment.ReplaceAll(data, nil)
 		if err == nil && json.Unmarshal(data, &config) == nil &&
 			(len(config.LoggedInUsers) > 0 || len(config.LastLoggedIn) > 0 && string(config.LastLoggedIn) != "null") {
+			return path
+		}
+	case "pi":
+		// pi's /login saves its keys and accounts here, by provider.
+		path := filepath.Join(project, "harness", "pi", "auth.json")
+		data, err := os.ReadFile(path)
+		var auth map[string]json.RawMessage
+		if err == nil && json.Unmarshal(data, &auth) == nil && len(auth) > 0 {
 			return path
 		}
 	case "codex":

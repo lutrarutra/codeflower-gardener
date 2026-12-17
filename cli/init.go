@@ -77,6 +77,7 @@ var agentDetails = map[string]string{
 	"opencode":    "OpenCode: OpenRouter, Anthropic, OpenAI, an endpoint of your own, …",
 	"antigravity": "Antigravity (Google's Gemini), with a Gemini API key",
 	"copilot":     "GitHub Copilot: a machine account's GitHub token, or OpenAI, Anthropic, OpenRouter or an endpoint of your own",
+	"pi":          "Pi, extended with pi packages: OpenRouter, Anthropic, OpenAI, DeepSeek, Google or an endpoint of your own",
 }
 
 // knownAgents are config.Agents, for code where config names serve.yml.
@@ -337,6 +338,7 @@ var providerKeySources = map[string]string{
 	"openai":     "platform.openai.com",
 	"deepseek":   "platform.deepseek.com",
 	"opencode":   "opencode.ai/auth (OpenCode Zen)",
+	"google":     "aistudio.google.com",
 }
 
 // askEndpoint asks what the key of an agent without one provider is for:
@@ -360,6 +362,11 @@ func askEndpoint(agent string, host *hostconfig.Config, p *prompter) (signIn boo
 			options = append(options, option{Key: provider, Label: provider, Detail: "an API key from " + providerKeySources[provider]})
 			providers = append(providers, provider)
 		}
+	case "pi":
+		for _, provider := range hostconfig.PiProviders {
+			options = append(options, option{Key: provider, Label: provider, Detail: "an API key from " + providerKeySources[provider]})
+			providers = append(providers, provider)
+		}
 	default:
 		for _, provider := range []string{"openrouter", "anthropic", "openai", "deepseek", "opencode"} {
 			options = append(options, option{Key: provider, Label: provider, Detail: "an API key from " + providerKeySources[provider]})
@@ -370,6 +377,10 @@ func askEndpoint(agent string, host *hostconfig.Config, p *prompter) (signIn boo
 	if agent == "opencode" {
 		options = append(options, option{Key: "s", Label: "Sign-in in the repository's project",
 			Detail: "in OpenCode's terminal UI; stored in the project, where the agent can read it: avoid on public repositories"})
+	}
+	if agent == "pi" {
+		options = append(options, option{Key: "s", Label: "Sign-in in the repository's project",
+			Detail: "pi's /login in its terminal UI: another provider's key, or an account; stored in the project, where the agent can read it: avoid on public repositories; " + preflight.SignInTerms["pi"]})
 	}
 	n, err := p.choose("What is "+agent+"'s key for?", options, 0)
 	if err != nil {

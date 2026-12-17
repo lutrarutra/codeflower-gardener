@@ -148,18 +148,21 @@ func TestAgentEndpoints(t *testing.T) {
 	if c.Agents["opencode"].Provider != "openrouter" || c.Agents["dsh"].Models[0] != "qwen3-coder" {
 		t.Fatalf("%+v", c.Agents)
 	}
-	for _, entry := range []string{"copilot: {provider: openrouter}", "copilot: {provider: openrouter, models: [openrouter/free]}", "copilot: {provider: deepseek, base_url: https://api.deepseek.com/v1}"} {
+	for _, entry := range []string{"copilot: {provider: openrouter}", "copilot: {provider: openrouter, models: [openrouter/free]}", "copilot: {provider: deepseek, base_url: https://api.deepseek.com/v1}",
+		"pi: {provider: google}", "pi: {base_url: http://llm.cluster:8000/v1, models: [qwen3-coder]}"} {
 		if _, err := Parse([]byte(sample + "agents:\n  " + entry + "\n")); err != nil {
 			t.Errorf("%s: %v", entry, err)
 		}
 	}
 	for entry, want := range map[string]string{
-		"claude: {provider: anthropic}":        "only dsh, opencode and copilot",
+		"claude: {provider: anthropic}":        "only dsh, opencode, copilot and pi",
 		"dsh: {provider: deepseek}":            "dsh has one provider",
 		"dsh: {base_url: llm.cluster/v1}":      "not an http(s) URL",
 		"opencode: {}":                         "give provider or base_url",
 		"opencode: {provider: x, models: [a]}": "only with base_url",
 		"copilot: {provider: deepseek}":        "Copilot knows openai, anthropic, openrouter",
+		"pi: {provider: mistral}":              "Pi knows openrouter, anthropic, openai, deepseek, google",
+		"pi: {provider: google, models: [a]}":  "only with base_url",
 	} {
 		if _, err := Parse([]byte(sample + "agents:\n  " + entry + "\n")); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: %v, want %q", entry, err, want)

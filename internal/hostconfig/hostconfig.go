@@ -52,8 +52,8 @@ type Config struct {
 	// Repos are the repositories served, OWNER/NAME.
 	Repos []string `yaml:"repos"`
 	// Agents say what an agent's key in secrets.env is for, where it is not
-	// the agent's one provider: OpenCode's or Copilot's provider, or an
-	// endpoint of your own (base_url) for dsh, OpenCode or Copilot. Here, and never in a repository's
+	// the agent's one provider: OpenCode's, Copilot's or Pi's provider, or an
+	// endpoint of your own (base_url) for dsh, OpenCode, Copilot or Pi. Here, and never in a repository's
 	// config, where a change could send the key to another server.
 	Agents map[string]Endpoint `yaml:"agents,omitempty"`
 
@@ -66,7 +66,8 @@ type Config struct {
 // (agents.<id>.provider, base_url and models).
 type Endpoint struct {
 	// Provider is one of OpenCode's providers (openrouter, anthropic, …) or
-	// Copilot's (CopilotProviders), or a name of your own with BaseURL.
+	// Copilot's (CopilotProviders) or Pi's (PiProviders), or a name of your own
+	// with BaseURL.
 	Provider string `yaml:"provider,omitempty"`
 	// BaseURL is an OpenAI-compatible endpoint, such as https://llm.example.org/v1.
 	BaseURL string `yaml:"base_url,omitempty"`
@@ -78,12 +79,41 @@ type Endpoint struct {
 // (base_url), and a provider (provider), as code flower's agent
 // descriptors say.
 func TakesEndpoint(agent string) (baseURL, provider bool) {
-	return agent == "dsh" || agent == "opencode" || agent == "copilot", agent == "opencode" || agent == "copilot"
+	several := agent == "opencode" || agent == "copilot" || agent == "pi"
+	return agent == "dsh" || several, several
 }
 
 // CopilotProviders are the providers Copilot takes without base_url (those of
 // the key proxy in Copilot's descriptor in codeflower-sandbox).
 var CopilotProviders = []string{"openai", "anthropic", "openrouter"}
+
+// PiProviders are the providers Pi takes without base_url (those of the key
+// proxy in Pi's descriptor in codeflower-sandbox). A key of another of pi's
+// providers goes into pi itself (/login in its terminal UI).
+var PiProviders = []string{"openrouter", "anthropic", "openai", "deepseek", "google"}
+
+// KnownProviders are the providers an agent takes without base_url, where it
+// takes only some; nil where it takes any (OpenCode) or none.
+func KnownProviders(agent string) []string {
+	switch agent {
+	case "copilot":
+		return CopilotProviders
+	case "pi":
+		return PiProviders
+	}
+	return nil
+}
+
+// AgentName is how messages name an agent.
+func AgentName(agent string) string {
+	switch agent {
+	case "copilot":
+		return "Copilot"
+	case "pi":
+		return "Pi"
+	}
+	return agent
+}
 
 var providerPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
 
@@ -101,14 +131,14 @@ func checkEndpoint(agent string, endpoint Endpoint) []string {
 	baseURL, provider := TakesEndpoint(agent)
 	where := "agents." + agent
 	if !baseURL && !provider {
-		return []string{fmt.Sprintf("%s: only dsh, opencode and copilot take a provider or endpoint", where)}
+		return []string{fmt.Sprintf("%s: only dsh, opencode, copilot and pi take a provider or endpoint", where)}
 	}
 	if endpoint.Provider != "" && !provider {
 		problems = append(problems, fmt.Sprintf("%s.provider: %s has one provider", where, agent))
 	} else if endpoint.Provider != "" && !providerPattern.MatchString(endpoint.Provider) {
 		problems = append(problems, fmt.Sprintf("%s.provider: %q is not a provider name", where, endpoint.Provider))
-	} else if agent == "copilot" && endpoint.Provider != "" && endpoint.BaseURL == "" && !slices.Contains(CopilotProviders, endpoint.Provider) {
-		problems = append(problems, fmt.Sprintf("%s.provider: Copilot knows %s; another provider needs its base_url", where, strings.Join(CopilotProviders, ", ")))
+	} else if known := KnownProviders(agent); known != nil && endpoint.Provider != "" && endpoint.BaseURL == "" && !slices.Contains(known, endpoint.Provider) {
+		problems = append(problems, fmt.Sprintf("%s.provider: %s knows %s; another provider needs its base_url", where, AgentName(agent), strings.Join(known, ", ")))
 	}
 	if endpoint.BaseURL != "" {
 		u, err := url.Parse(endpoint.BaseURL)
